@@ -1,6 +1,15 @@
 import { readFileSync } from "node:fs";
 
-const REQUIRED_KEYS = ["APP_NAME", "APP_ENV", "HOST", "PORT", "LOG_LEVEL"];
+const REQUIRED_KEYS = [
+  "APP_NAME",
+  "APP_ENV",
+  "HOST",
+  "PORT",
+  "LOG_LEVEL",
+  "DATABASE_PATH",
+  "SESSION_IDLE_MINUTES",
+  "SEED_TEST_USERS"
+];
 const LOG_LEVELS = new Set(["INFO", "WARNING", "ERROR"]);
 
 export function parseEnvFile(contents) {
@@ -60,12 +69,20 @@ export function validateConfig(values) {
     }
   }
 
+  const seedTestUsers = values.SEED_TEST_USERS.toLowerCase();
+  if (!new Set(["true", "false"]).has(seedTestUsers)) {
+    throw new Error("Настройка SEED_TEST_USERS должна быть true или false");
+  }
+
   return Object.freeze({
     appName: values.APP_NAME.trim(),
     appEnv: values.APP_ENV.trim(),
     host: values.HOST.trim(),
     port,
     logLevel: values.LOG_LEVEL.toUpperCase(),
+    databasePath: values.DATABASE_PATH.trim(),
+    sessionIdleMinutes: readPositiveInteger(values, "SESSION_IDLE_MINUTES", 30),
+    seedTestUsers: seedTestUsers === "true",
     dependencyUrl,
     dependencyTimeoutMs: readPositiveInteger(values, "DEPENDENCY_CHECK_TIMEOUT_MS", 1000),
     dependencyAttempts: readPositiveInteger(values, "DEPENDENCY_CHECK_ATTEMPTS", 3),

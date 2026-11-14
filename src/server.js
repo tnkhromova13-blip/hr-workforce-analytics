@@ -1,5 +1,7 @@
 import { setTimeout as wait } from "node:timers/promises";
 import { createApp } from "./app.js";
+import { openAuthDatabase } from "./auth/database.js";
+import { createAuthService } from "./auth/service.js";
 import { loadConfig } from "./config.js";
 import { createLogger } from "./logger.js";
 
@@ -29,14 +31,18 @@ async function checkDependency(config, logger) {
 
 export async function start({ envPath = ".env", processEnv = process.env, output = console } = {}) {
   let logger = createLogger("INFO", output);
+  let database;
 
   try {
     const config = loadConfig({ envPath, processEnv });
     logger = createLogger(config.logLevel, output);
     logger.info("startup_started", "Запуск приложения", { environment: config.appEnv, host: config.host, port: config.port });
     await checkDependency(config, logger);
+    database = openAuthDatabase(config.databasePath, { seedTestUsers: config.seedTestUsers });
+    const auth = createAuthService(database, { sessionIdleMinutes: config.sessionIdleMinutes });
+    logger.info("auth_database_ready", "База авторизации готова", { migrations: 1, seedEnabled: config.seedTestUsers });
 
-    const server = createApp({ config, logger });
+    const server = createApp({ config, logger, auth });
     await new Promise((resolve, reject) => {
       server.once("listening", resolve);
       server.once("error", reject);
@@ -47,8 +53,9 @@ export async function start({ envPath = ".env", processEnv = process.env, output
       environment: config.appEnv,
       url: `http://${config.host}:${config.port}`
     });
-    return { server, config, logger };
+    return { server, config, logger, database };
   } catch (error) {
+    if (database) database.close();
     if (error.code === "EADDRINUSE") {
       logger.warning("port_unavailable", "Порт уже занят", { errorCode: error.code });
     }
@@ -65,6 +72,7 @@ function installShutdownHandlers(runtime) {
         runtime.logger.error("shutdown_failed", "Не удалось корректно остановить приложение", { errorName: error.name });
         process.exitCode = 1;
       } else {
+        runtime.database.close();
         runtime.logger.info("shutdown_complete", "Приложение остановлено");
       }
     });

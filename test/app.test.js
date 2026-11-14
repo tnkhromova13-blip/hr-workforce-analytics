@@ -2,13 +2,17 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
 import { createApp } from "../src/app.js";
+import { openAuthDatabase } from "../src/auth/database.js";
+import { createAuthService } from "../src/auth/service.js";
 import { createLogger } from "../src/logger.js";
 
 const config = { appName: "HR analytics", appEnv: "test" };
 const silentOutput = { log() {}, warn() {}, error() {} };
 
 async function withServer(run) {
-  const server = createApp({ config, logger: createLogger("INFO", silentOutput), startedAt: new Date("2026-11-14T09:00:00Z") });
+  const database = openAuthDatabase(":memory:", { seedTestUsers: true, now: () => new Date("2026-11-14T09:00:00Z") });
+  const auth = createAuthService(database);
+  const server = createApp({ config, logger: createLogger("INFO", silentOutput), auth, startedAt: new Date("2026-11-14T09:00:00Z") });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
@@ -16,12 +20,13 @@ async function withServer(run) {
     await run(`http://127.0.0.1:${address.port}`);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    database.close();
   }
 }
 
 test("readiness page and health endpoints respond", async () => {
   await withServer(async (baseUrl) => {
-    const page = await fetch(baseUrl);
+    const page = await fetch(`${baseUrl}/ready`);
     assert.equal(page.status, 200);
     assert.match(await page.text(), /Локальная версия запущена/u);
     assert.match(page.headers.get("content-security-policy"), /default-src 'self'/u);
@@ -39,11 +44,9 @@ test("readiness page and health endpoints respond", async () => {
 
 test("unknown route and unsupported method return safe error states", async () => {
   await withServer(async (baseUrl) => {
-    const missing = await fetch(`${baseUrl}/missing`);
-    assert.equal(missing.status, 404);
-    const missingBody = await missing.json();
-    assert.equal(missingBody.message, "Страница не найдена");
-    assert.ok(missingBody.requestId);
+    const missing = await fetch(`${baseUrl}/missing`, { redirect: "manual" });
+    assert.equal(missing.status, 303);
+    assert.equal(missing.headers.get("location"), "/login");
 
     const rejected = await fetch(`${baseUrl}/health/ready`, { method: "POST" });
     assert.equal(rejected.status, 405);
@@ -51,5 +54,165 @@ test("unknown route and unsupported method return safe error states", async () =
 
     const sanitized = await fetch(`${baseUrl}/health/live`, { headers: { "x-request-id": "../../private" } });
     assert.notEqual(sanitized.headers.get("x-request-id"), "../../private");
+  });
+});
+
+test("roles receive their start page and direct links are checked on the server", async () => {
+  await withServer(async (baseUrl) => {
+    const login = await fetch(`${baseUrl}/login`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ login: "manager.a.test", password: "Manager2026Pass" })
+    });
+    assert.equal(login.status, 303);
+    assert.equal(login.headers.get("location"), "/dashboard?department=A");
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+
+    const own = await fetch(`${baseUrl}/dashboard?department=A`, { headers: { cookie } });
+    assert.equal(own.status, 200);
+    assert.match(await own.text(), /Подразделение A/u);
+
+    const foreign = await fetch(`${baseUrl}/dashboard?department=B`, { headers: { cookie } });
+    assert.equal(foreign.status, 403);
+    assert.match(await foreign.text(), /Нет доступа/u);
+
+    const users = await fetch(`${baseUrl}/users`, { headers: { cookie } });
+    assert.equal(users.status, 403);
+  });
+});
+
+test("HR and director receive the agreed menus and start pages", async () => {
+  await withServer(async (baseUrl) => {
+    const loginAs = async (login, password) => fetch(`${baseUrl}/login`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ login, password })
+    });
+
+    const hrLogin = await loginAs("hr.test", "HrSafe2026Pass");
+    assert.equal(hrLogin.headers.get("location"), "/users");
+    const hrCookie = hrLogin.headers.get("set-cookie").split(";")[0];
+    const hrPage = await fetch(`${baseUrl}/users`, { headers: { cookie: hrCookie } });
+    const hrHtml = await hrPage.text();
+    assert.match(hrHtml, /Дашборд персонала/u);
+    assert.match(hrHtml, /Планирование персонала/u);
+    assert.match(hrHtml, /Загрузка данных/u);
+    assert.match(hrHtml, /Пользователи/u);
+
+    const directorLogin = await loginAs("director.test", "Director2026Pass");
+    assert.equal(directorLogin.headers.get("location"), "/dashboard?scope=company");
+    const directorCookie = directorLogin.headers.get("set-cookie").split(";")[0];
+    const directorPage = await fetch(`${baseUrl}/dashboard?scope=company`, { headers: { cookie: directorCookie } });
+    const directorHtml = await directorPage.text();
+    assert.match(directorHtml, /Вся компания/u);
+    assert.doesNotMatch(directorHtml, /Загрузка данных/u);
+    assert.doesNotMatch(directorHtml, /Пользователи/u);
+  });
+});
+
+test("invalid CSRF does not end an active session", async () => {
+  await withServer(async (baseUrl) => {
+    const login = await fetch(`${baseUrl}/login`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ login: "hr.test", password: "HrSafe2026Pass" })
+    });
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+    const rejected = await fetch(`${baseUrl}/logout`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ csrf: "invalid" })
+    });
+    assert.equal(rejected.status, 403);
+    const stillActive = await fetch(`${baseUrl}/users`, { headers: { cookie } });
+    assert.equal(stillActive.status, 200);
+  });
+});
+
+test("temporary account can access only the password change page", async () => {
+  await withServer(async (baseUrl) => {
+    const login = await fetch(`${baseUrl}/login`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ login: "first.login.test", password: "Temporary2026" })
+    });
+    assert.equal(login.headers.get("location"), "/change-password");
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+
+    const direct = await fetch(`${baseUrl}/dashboard?department=A`, { redirect: "manual", headers: { cookie } });
+    assert.equal(direct.status, 303);
+    assert.equal(direct.headers.get("location"), "/change-password");
+  });
+});
+
+test("mandatory password change persists, validates input and logout ends the session", async () => {
+  await withServer(async (baseUrl) => {
+    const login = await fetch(`${baseUrl}/login`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ login: "first.login.test", password: "Temporary2026" })
+    });
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+    const changePage = await fetch(`${baseUrl}/change-password`, { headers: { cookie } });
+    const changeHtml = await changePage.text();
+    const csrf = changeHtml.match(/name="csrf" value="([^"]+)"/u)?.[1];
+    assert.ok(csrf);
+
+    const mismatch = await fetch(`${baseUrl}/change-password`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ csrf, currentPassword: "Temporary2026", newPassword: "Changed2026Pass", repeatedPassword: "another" })
+    });
+    assert.equal(mismatch.status, 422);
+    assert.match(await mismatch.text(), /Пароли не совпадают/u);
+
+    const changed = await fetch(`${baseUrl}/change-password`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ csrf, currentPassword: "Temporary2026", newPassword: "Changed2026Pass", repeatedPassword: "Changed2026Pass" })
+    });
+    assert.equal(changed.status, 303);
+    assert.match(changed.headers.get("location"), /dashboard\?department=A&passwordChanged=1/u);
+
+    const dashboard = await fetch(`${baseUrl}${changed.headers.get("location")}`, { headers: { cookie } });
+    const dashboardHtml = await dashboard.text();
+    assert.match(dashboardHtml, /Пароль успешно изменён/u);
+    const logoutCsrf = dashboardHtml.match(/name="csrf" value="([^"]+)"/u)?.[1];
+    assert.ok(logoutCsrf);
+
+    const logout = await fetch(`${baseUrl}/logout`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ csrf: logoutCsrf })
+    });
+    assert.equal(logout.status, 303);
+    assert.match(logout.headers.get("set-cookie"), /Max-Age=0/u);
+
+    const afterLogout = await fetch(`${baseUrl}/dashboard?department=A`, { redirect: "manual", headers: { cookie } });
+    assert.equal(afterLogout.status, 303);
+    assert.equal(afterLogout.headers.get("location"), "/login");
+  });
+});
+
+test("known and unknown login receive the same invalid-credential message", async () => {
+  await withServer(async (baseUrl) => {
+    const submit = (login) => fetch(`${baseUrl}/login`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ login, password: "wrong-password" })
+    });
+    const known = await submit("hr.test");
+    const unknown = await submit("missing.test");
+    assert.equal(known.status, 401);
+    assert.equal(unknown.status, 401);
+    assert.match(await known.text(), /Неверный логин или пароль/u);
+    assert.match(await unknown.text(), /Неверный логин или пароль/u);
   });
 });

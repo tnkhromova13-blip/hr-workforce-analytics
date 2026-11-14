@@ -7,7 +7,10 @@ const validValues = {
   APP_ENV: "test",
   HOST: "127.0.0.1",
   PORT: "4173",
-  LOG_LEVEL: "INFO"
+  LOG_LEVEL: "INFO",
+  DATABASE_PATH: "data/auth.sqlite",
+  SESSION_IDLE_MINUTES: "30",
+  SEED_TEST_USERS: "true"
 };
 
 test("parseEnvFile reads comments, empty values and values containing equals", () => {
@@ -30,6 +33,9 @@ test("validateConfig accepts the stage-one configuration", () => {
   assert.equal(config.port, 4173);
   assert.equal(config.dependencyUrl, null);
   assert.equal(config.logLevel, "INFO");
+  assert.equal(config.databasePath, "data/auth.sqlite");
+  assert.equal(config.sessionIdleMinutes, 30);
+  assert.equal(config.seedTestUsers, true);
 });
 
 test("validateConfig explains a missing required setting", () => {
@@ -39,4 +45,9 @@ test("validateConfig explains a missing required setting", () => {
 test("validateConfig rejects invalid port and dependency URL", () => {
   assert.throws(() => validateConfig({ ...validValues, PORT: "70000" }), /1 до 65535/u);
   assert.throws(() => validateConfig({ ...validValues, DEPENDENCY_CHECK_URL: "file:///tmp/data" }), /http/u);
+});
+
+test("validateConfig rejects invalid authentication settings", () => {
+  assert.throws(() => validateConfig({ ...validValues, SESSION_IDLE_MINUTES: "0" }), /SESSION_IDLE_MINUTES/u);
+  assert.throws(() => validateConfig({ ...validValues, SEED_TEST_USERS: "yes" }), /true или false/u);
 });
