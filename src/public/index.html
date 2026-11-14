@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Страница готовности локальной версии HR-аналитики">
+  <title>{{APP_NAME}} — готовность</title>
+  <style>
+    :root{--bg:#1c203b;--surface:#292f50;--surface-2:#242945;--text:#f4f6fb;--muted:#969db5;--accent:#2ed3b2;--error:#ff6685;--border:#3a4263;--success:#35d49a;--shadow:0 18px 52px rgba(10,13,30,.34)}
+    *{box-sizing:border-box}html{color-scheme:dark}body{min-width:320px;margin:0;background:var(--bg);color:var(--text);font:400 14px/20px Inter,Arial,sans-serif;-webkit-font-smoothing:antialiased}
+    body::before{content:"";position:fixed;inset:0;pointer-events:none;background:radial-gradient(circle at 85% 0,rgba(66,133,244,.16),transparent 34rem),radial-gradient(circle at 0 70%,rgba(46,211,178,.08),transparent 28rem)}
+    .page{position:relative;width:min(1080px,calc(100% - 40px));min-height:100vh;margin:auto;padding:40px 0 56px}.topbar{display:flex;align-items:center;justify-content:space-between;gap:18px}.brand{display:flex;align-items:center;gap:12px;font-weight:600}.brand-mark{display:grid;width:36px;height:36px;place-items:center;border-radius:8px;background:linear-gradient(135deg,var(--accent),#4285f4);color:#152038}.env{padding:6px 10px;border:1px solid var(--border);border-radius:999px;color:var(--muted);font-size:11px}
+    main{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(310px,.65fr);align-items:center;gap:56px;min-height:calc(100vh - 132px);padding:48px 0}.eyebrow{display:inline-flex;align-items:center;gap:8px;color:var(--accent);font-size:11px;font-weight:600;letter-spacing:.09em;text-transform:uppercase}.eyebrow::before{content:"";width:18px;height:2px;background:var(--accent);box-shadow:0 0 12px rgba(46,211,178,.65)}h1{max-width:680px;margin:16px 0 14px;font-size:clamp(32px,5vw,58px);line-height:1.08;font-weight:600;letter-spacing:-.04em}.lead{max-width:620px;margin:0;color:#b8bfd2;font-size:17px;line-height:27px}.scope{display:flex;flex-wrap:wrap;gap:9px;margin-top:28px}.scope span{padding:7px 10px;background:rgba(255,255,255,.04);border:1px solid var(--border);border-radius:999px;color:var(--muted);font-size:11px}
+    .status-card{position:relative;padding:24px;background:rgba(41,47,80,.92);border:1px solid var(--border);border-radius:10px;box-shadow:var(--shadow);overflow:hidden}.status-card::before{content:"";position:absolute;inset:0 0 auto;height:3px;background:var(--accent)}.status-icon{display:grid;width:50px;height:50px;place-items:center;margin-bottom:24px;border:1px solid rgba(46,211,178,.28);border-radius:10px;background:rgba(46,211,178,.1);color:var(--accent)}.status-card[data-state="checking"]::before{background:#ffd23f}.status-card[data-state="checking"] .status-icon{color:#ffd23f}.status-card[data-state="error"]::before{background:var(--error)}.status-card[data-state="error"] .status-icon{color:var(--error);border-color:rgba(255,102,133,.3);background:rgba(255,102,133,.09)}h2{margin:0 0 7px;font-size:22px;line-height:30px}.status-meta{min-height:40px;margin:0;color:var(--muted)}.checks{display:grid;gap:10px;margin:22px 0;padding:18px 0;border-block:1px solid var(--border)}.check{display:flex;align-items:center;justify-content:space-between;gap:16px}.check span{color:var(--muted)}.check b{color:var(--success);font-size:11px}.button{display:inline-flex;width:100%;min-height:42px;align-items:center;justify-content:center;padding:10px 16px;border:0;border-radius:8px;background:var(--accent);color:#102b2a;font:600 13px/18px Inter,Arial,sans-serif;cursor:pointer;box-shadow:0 6px 16px rgba(46,211,178,.22);transition:transform 120ms cubic-bezier(.2,0,0,1),background 160ms}.button:hover{transform:translateY(-1px);background:#43e1c1}.button:disabled{cursor:wait;opacity:.58;transform:none}footer{color:#747c99;font-size:11px}
+    @media(max-width:760px){.page{width:min(100% - 24px,560px);padding-top:20px}.topbar{align-items:flex-start}.brand span{max-width:220px}.env{flex:none}main{grid-template-columns:1fr;align-content:center;gap:32px;min-height:auto;padding:64px 0 48px}h1{font-size:38px}.lead{font-size:15px;line-height:24px}.status-card{padding:20px}}
+    @media(max-width:390px){.page{width:calc(100% - 24px)}.brand span{max-width:180px}h1{font-size:34px}.scope{display:grid;grid-template-columns:1fr}.scope span{text-align:center}.status-card{border-radius:8px}}
+    @media(prefers-reduced-motion:reduce){*{transition-duration:.01ms!important}}
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div class="brand"><div class="brand-mark" aria-hidden="true">✓</div><span>{{APP_NAME}}</span></div>
+      <span class="env">{{APP_ENV}}</span>
+    </header>
+    <main>
+      <section>
+        <span class="eyebrow">Этап 1 · Фундамент</span>
+        <h1>Локальная версия запущена</h1>
+        <p class="lead">Каркас приложения проверил конфигурацию и готов принимать следующие этапы разработки.</p>
+        <div class="scope" aria-label="Состав этапа">
+          <span>Конфигурация среды</span><span>Проверка готовности</span><span>Обработка ошибок</span><span>Структурный журнал</span>
+        </div>
+      </section>
+      <section class="status-card" data-status-card data-state="checking" aria-live="polite">
+        <div class="status-icon" aria-hidden="true">●</div>
+        <h2 data-status-text>Проверяем готовность…</h2>
+        <p class="status-meta" data-status-meta>Запрашиваем состояние локального сервиса</p>
+        <div class="checks">
+          <div class="check"><span>Приложение</span><b>Доступно</b></div>
+          <div class="check"><span>Конфигурация</span><b>Проверена</b></div>
+          <div class="check"><span>Бизнес-данные</span><b>Следующий этап</b></div>
+        </div>
+        <button class="button" type="button" data-check-button>Проверить ещё раз</button>
+      </section>
+    </main>
+    <footer>Локальный контур разработки · Данные пользователей не подключены</footer>
+  </div>
+  <script src="/app.js" defer></script>
+</body>
+</html>

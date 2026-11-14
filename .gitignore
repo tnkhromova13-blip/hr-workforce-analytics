@@ -1,0 +1,44 @@
+# Local environment values
+.env
+.env.*
+!.env.example
+
+# Local databases and SQLite sidecar files
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db3
+*.db3-*
+*.dump
+*.sql.gz
+
+# Local storage, user files and backups
+data/
+storage/
+uploads/
+user-files/
+backups/
+*.bak
+*.backup
+*.xls
+*.xlsx
+*.xlsm
+*.xlsb
+*.csv
+*.tsv
+*.zip
+*.7z
+*.tar
+*.gz
+
+# Logs and local system files
+logs/
+*.log
+*.log.*
+coverage/
+Thumbs.db
+Desktop.ini
+.DS_Store

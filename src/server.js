@@ -1,0 +1,80 @@
+import { setTimeout as wait } from "node:timers/promises";
+import { createApp } from "./app.js";
+import { loadConfig } from "./config.js";
+import { createLogger } from "./logger.js";
+
+async function checkDependency(config, logger) {
+  if (!config.dependencyUrl) return;
+
+  for (let attempt = 1; attempt <= config.dependencyAttempts; attempt += 1) {
+    try {
+      const response = await fetch(config.dependencyUrl, {
+        signal: AbortSignal.timeout(config.dependencyTimeoutMs)
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      logger.info("dependency_ready", "Зависимость доступна", { attempt });
+      return;
+    } catch (error) {
+      logger.warning("dependency_unavailable", "Зависимость временно недоступна", {
+        attempt,
+        attempts: config.dependencyAttempts,
+        errorName: error.name
+      });
+      if (attempt < config.dependencyAttempts) await wait(config.dependencyRetryMs);
+    }
+  }
+
+  throw new Error("Зависимость недоступна после всех попыток. Проверьте DEPENDENCY_CHECK_URL");
+}
+
+export async function start({ envPath = ".env", processEnv = process.env, output = console } = {}) {
+  let logger = createLogger("INFO", output);
+
+  try {
+    const config = loadConfig({ envPath, processEnv });
+    logger = createLogger(config.logLevel, output);
+    logger.info("startup_started", "Запуск приложения", { environment: config.appEnv, host: config.host, port: config.port });
+    await checkDependency(config, logger);
+
+    const server = createApp({ config, logger });
+    await new Promise((resolve, reject) => {
+      server.once("listening", resolve);
+      server.once("error", reject);
+      server.listen(config.port, config.host);
+    });
+
+    logger.info("startup_ready", "Приложение готово", {
+      environment: config.appEnv,
+      url: `http://${config.host}:${config.port}`
+    });
+    return { server, config, logger };
+  } catch (error) {
+    if (error.code === "EADDRINUSE") {
+      logger.warning("port_unavailable", "Порт уже занят", { errorCode: error.code });
+    }
+    logger.error("startup_aborted", "Запуск прерван", { errorName: error.name, errorCode: error.code, reason: error.message });
+    throw error;
+  }
+}
+
+function installShutdownHandlers(runtime) {
+  const shutdown = (signal) => {
+    runtime.logger.info("shutdown_started", "Остановка приложения", { signal });
+    runtime.server.close((error) => {
+      if (error) {
+        runtime.logger.error("shutdown_failed", "Не удалось корректно остановить приложение", { errorName: error.name });
+        process.exitCode = 1;
+      } else {
+        runtime.logger.info("shutdown_complete", "Приложение остановлено");
+      }
+    });
+  };
+  process.once("SIGINT", () => shutdown("SIGINT"));
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+}
+
+if (process.argv[1] && import.meta.url === new URL(`file:///${process.argv[1].replaceAll("\\", "/")}`).href) {
+  start().then(installShutdownHandlers).catch(() => {
+    process.exitCode = 1;
+  });
+}
