@@ -8,7 +8,11 @@ const REQUIRED_KEYS = [
   "LOG_LEVEL",
   "DATABASE_PATH",
   "SESSION_IDLE_MINUTES",
-  "SEED_TEST_USERS"
+  "SEED_TEST_USERS",
+  "BUSINESS_DATABASE_PATH",
+  "FILE_STORAGE_PATH",
+  "MAX_ORIGINAL_FILE_BYTES",
+  "SEED_BUSINESS_DATA"
 ];
 const LOG_LEVELS = new Set(["INFO", "WARNING", "ERROR"]);
 
@@ -73,6 +77,10 @@ export function validateConfig(values) {
   if (!new Set(["true", "false"]).has(seedTestUsers)) {
     throw new Error("Настройка SEED_TEST_USERS должна быть true или false");
   }
+  const seedBusinessData = values.SEED_BUSINESS_DATA.toLowerCase();
+  if (!new Set(["true", "false"]).has(seedBusinessData)) {
+    throw new Error("Настройка SEED_BUSINESS_DATA должна быть true или false");
+  }
 
   return Object.freeze({
     appName: values.APP_NAME.trim(),
@@ -83,6 +91,10 @@ export function validateConfig(values) {
     databasePath: values.DATABASE_PATH.trim(),
     sessionIdleMinutes: readPositiveInteger(values, "SESSION_IDLE_MINUTES", 30),
     seedTestUsers: seedTestUsers === "true",
+    businessDatabasePath: values.BUSINESS_DATABASE_PATH.trim(),
+    fileStoragePath: values.FILE_STORAGE_PATH.trim(),
+    maxOriginalFileBytes: readPositiveInteger(values, "MAX_ORIGINAL_FILE_BYTES", 10 * 1024 * 1024),
+    seedBusinessData: seedBusinessData === "true",
     dependencyUrl,
     dependencyTimeoutMs: readPositiveInteger(values, "DEPENDENCY_CHECK_TIMEOUT_MS", 1000),
     dependencyAttempts: readPositiveInteger(values, "DEPENDENCY_CHECK_ATTEMPTS", 3),

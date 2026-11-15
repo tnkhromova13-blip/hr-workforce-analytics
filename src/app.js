@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
-import { errorPage, homePath, loginPage, passwordPage, workspacePage } from "./auth/views.js";
+import { errorPage, homePath, loginPage, passwordPage, storagePage, workspacePage } from "./auth/views.js";
 
 const publicAssets = new Map([
   ["/app.css", ["text/css; charset=utf-8", readFileSync(fileURLToPath(new URL("./public/styles.css", import.meta.url)), "utf8")]],
@@ -107,7 +107,7 @@ function isAllowed(session, path, url) {
   return true;
 }
 
-export function createApp({ config, logger, auth, startedAt = new Date() }) {
+export function createApp({ config, logger, auth, businessStorage, startedAt = new Date() }) {
   const readyPage = readyTemplate
     .replaceAll("{{APP_NAME}}", config.appName)
     .replaceAll("{{APP_ENV}}", config.appEnv);
@@ -283,6 +283,38 @@ export function createApp({ config, logger, auth, startedAt = new Date() }) {
     if (new Set(["GET", "HEAD"]).has(method) && path === "/security") {
       const refreshedSession = auth.getSession(sessionToken, { touch: false });
       send(response, 200, "text/html; charset=utf-8", passwordPage({ appName: config.appName, session: refreshedSession, success: url.searchParams.get("changed") === "1" }), requestId, method);
+      return;
+    }
+
+    const originalMatch = path.match(/^\/uploads\/versions\/([^/]+)\/original$/u);
+    if (new Set(["GET", "HEAD"]).has(method) && originalMatch) {
+      try {
+        const original = businessStorage.readOriginal(decodeURIComponent(originalMatch[1]), { userId: session.user_id, role: session.role });
+        send(response, 200, "application/octet-stream", original.content, requestId, method, {
+          "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(original.original_filename)}`
+        });
+      } catch (error) {
+        const statusCode = error.statusCode || 500;
+        send(response, statusCode, "text/html; charset=utf-8", errorPage({
+          appName: config.appName,
+          statusCode,
+          title: statusCode === 403 ? "Нет доступа" : statusCode === 404 ? "Файл не найден" : "Не удалось выдать файл",
+          message: error.message,
+          requestId,
+          signedIn: true
+        }), requestId, method);
+      }
+      return;
+    }
+
+    if (new Set(["GET", "HEAD"]).has(method) && new Set(["/uploads", "/uploads/storage"]).has(path)) {
+      if (session.role !== "HR") {
+        logger.warning("access_denied", "Отказ в доступе к бизнес-хранилищу", { requestId, userId: session.user_id, role: session.role, path });
+        send(response, 403, "text/html; charset=utf-8", errorPage({ appName: config.appName, statusCode: 403, title: "Нет доступа", message: "Хранилище и оригиналы доступны только HR", requestId, signedIn: true }), requestId, method);
+        return;
+      }
+      const summary = businessStorage.getSummary({ userId: session.user_id, role: session.role });
+      send(response, 200, "text/html; charset=utf-8", storagePage({ appName: config.appName, session, summary }), requestId, method);
       return;
     }
 

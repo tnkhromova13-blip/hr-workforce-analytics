@@ -2,6 +2,8 @@ import { setTimeout as wait } from "node:timers/promises";
 import { createApp } from "./app.js";
 import { openAuthDatabase } from "./auth/database.js";
 import { createAuthService } from "./auth/service.js";
+import { openBusinessDatabase } from "./business/database.js";
+import { createBusinessStorage } from "./business/storage.js";
 import { loadConfig } from "./config.js";
 import { createLogger } from "./logger.js";
 
@@ -32,6 +34,7 @@ async function checkDependency(config, logger) {
 export async function start({ envPath = ".env", processEnv = process.env, output = console } = {}) {
   let logger = createLogger("INFO", output);
   let database;
+  let businessDatabase;
 
   try {
     const config = loadConfig({ envPath, processEnv });
@@ -41,8 +44,17 @@ export async function start({ envPath = ".env", processEnv = process.env, output
     database = openAuthDatabase(config.databasePath, { seedTestUsers: config.seedTestUsers });
     const auth = createAuthService(database, { sessionIdleMinutes: config.sessionIdleMinutes });
     logger.info("auth_database_ready", "База авторизации готова", { migrations: 1, seedEnabled: config.seedTestUsers });
+    businessDatabase = openBusinessDatabase(config.businessDatabasePath);
+    const businessStorage = createBusinessStorage(businessDatabase, {
+      storageRoot: config.fileStoragePath,
+      maxFileBytes: config.maxOriginalFileBytes,
+      logger
+    });
+    if (config.seedBusinessData) businessStorage.ensureSyntheticSeed();
+    const integrity = businessStorage.verifyIntegrity();
+    logger.info("business_storage_ready", "Бизнес-хранилище готово", { migrations: 1, seedEnabled: config.seedBusinessData, checkedFiles: integrity.checkedFiles });
 
-    const server = createApp({ config, logger, auth });
+    const server = createApp({ config, logger, auth, businessStorage });
     await new Promise((resolve, reject) => {
       server.once("listening", resolve);
       server.once("error", reject);
@@ -53,8 +65,9 @@ export async function start({ envPath = ".env", processEnv = process.env, output
       environment: config.appEnv,
       url: `http://${config.host}:${config.port}`
     });
-    return { server, config, logger, database };
+    return { server, config, logger, database, businessDatabase };
   } catch (error) {
+    if (businessDatabase) businessDatabase.close();
     if (database) database.close();
     if (error.code === "EADDRINUSE") {
       logger.warning("port_unavailable", "Порт уже занят", { errorCode: error.code });
@@ -72,6 +85,7 @@ function installShutdownHandlers(runtime) {
         runtime.logger.error("shutdown_failed", "Не удалось корректно остановить приложение", { errorName: error.name });
         process.exitCode = 1;
       } else {
+        runtime.businessDatabase.close();
         runtime.database.close();
         runtime.logger.info("shutdown_complete", "Приложение остановлено");
       }

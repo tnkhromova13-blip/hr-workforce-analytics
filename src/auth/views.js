@@ -113,6 +113,27 @@ export function workspacePage({ appName, session, path, title, description, flas
   return documentShell({ title, appName, body, pageClass: "app-page" });
 }
 
+export function storagePage({ appName, session, summary }) {
+  const versionRows = summary.versions.map((version) => `<tr>
+    <td><strong>${escapeHtml(version.source_type)}</strong><span>${version.is_synthetic ? "Синтетический файл" : "Исходный файл"}</span></td>
+    <td>${escapeHtml(version.periods.join(", ") || "Не указан")}</td>
+    <td><code>${escapeHtml(version.id)}</code></td>
+    <td>${escapeHtml(version.original_filename)}<span>${version.size_bytes} байт</span></td>
+    <td><a class="button secondary" href="/uploads/versions/${encodeURIComponent(version.id)}/original">Скачать оригинал</a></td>
+  </tr>`).join("");
+  const unverified = [...new Set(summary.versions.flatMap((version) => version.unverifiedFields))];
+  const body = `<div class="app-shell">
+    <aside class="sidebar">${logo(appName)}<nav aria-label="Главное меню">${navItems(session, "/uploads")}</nav><div class="profile-card"><span class="avatar">${escapeHtml(session.first_name[0])}${escapeHtml(session.last_name[0])}</span><div><strong>${escapeHtml(session.first_name)} ${escapeHtml(session.last_name)}</strong><span>${escapeHtml(ROLE_LABELS[session.role])}</span></div></div></aside>
+    <main class="workspace">
+      <header class="workspace-header"><div><span class="section-label">Этап 3 · Бизнес-хранение</span><h1>Загрузка данных</h1><p class="muted">Локальная база, версии и оригиналы файлов</p></div><div class="profile-actions"><a class="button secondary" href="/security">Безопасность</a><form method="post" action="/logout"><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><button class="button ghost" type="submit">Выйти</button></form></div></header>
+      <div class="summary-grid"><article><span>Версии</span><strong>${summary.counts.upload_versions}</strong></article><article><span>Показатели</span><strong>${summary.counts.metric_values}</strong></article><article><span>Вакансии</span><strong>${summary.counts.vacancy_snapshots}</strong></article><article><span>Планы</span><strong>${summary.counts.plans}</strong></article></div>
+      <section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Сохранённые версии</span><h2>Оригиналы и идентификаторы</h2></div><span class="status-pill">Целостность проверена</span></div><div class="table-scroll"><table><thead><tr><th>Источник</th><th>Период</th><th>Идентификатор версии</th><th>Файл</th><th></th></tr></thead><tbody>${versionRows}</tbody></table></div></section>
+      <section class="notice"><strong>Поля требуют сверки с обезличенными Excel</strong><p>Используются синтетические файлы. Пока не подтверждены: ${escapeHtml(unverified.join(", "))}.</p><p>Выбор и разбор <code>.xlsx</code>, предпросмотр и публикация появятся на этапе 4.</p></section>
+    </main>
+  </div>`;
+  return documentShell({ title: "Загрузка данных", appName, body, pageClass: "app-page" });
+}
+
 export function errorPage({ appName, statusCode, title, message, requestId, signedIn = false }) {
   const body = `<main class="error-layout">${logo(appName)}<section class="error-card"><span class="error-code">${statusCode}</span><h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p><p class="request-id">Идентификатор запроса: ${escapeHtml(requestId)}</p><a class="button primary" href="${signedIn ? "/" : "/login"}">${signedIn ? "Вернуться в доступный раздел" : "Перейти ко входу"}</a></section></main>`;
   return documentShell({ title, appName, body, pageClass: "auth-page" });

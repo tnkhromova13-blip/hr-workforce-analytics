@@ -10,7 +10,11 @@ const validValues = {
   LOG_LEVEL: "INFO",
   DATABASE_PATH: "data/auth.sqlite",
   SESSION_IDLE_MINUTES: "30",
-  SEED_TEST_USERS: "true"
+  SEED_TEST_USERS: "true",
+  BUSINESS_DATABASE_PATH: "data/business.sqlite",
+  FILE_STORAGE_PATH: "storage/originals",
+  MAX_ORIGINAL_FILE_BYTES: "10485760",
+  SEED_BUSINESS_DATA: "true"
 };
 
 test("parseEnvFile reads comments, empty values and values containing equals", () => {
@@ -28,7 +32,7 @@ test("parseEnvFile reports a malformed line without echoing its contents", () =>
   );
 });
 
-test("validateConfig accepts the stage-one configuration", () => {
+test("validateConfig accepts the current local configuration", () => {
   const config = validateConfig(validValues);
   assert.equal(config.port, 4173);
   assert.equal(config.dependencyUrl, null);
@@ -36,6 +40,10 @@ test("validateConfig accepts the stage-one configuration", () => {
   assert.equal(config.databasePath, "data/auth.sqlite");
   assert.equal(config.sessionIdleMinutes, 30);
   assert.equal(config.seedTestUsers, true);
+  assert.equal(config.businessDatabasePath, "data/business.sqlite");
+  assert.equal(config.fileStoragePath, "storage/originals");
+  assert.equal(config.maxOriginalFileBytes, 10485760);
+  assert.equal(config.seedBusinessData, true);
 });
 
 test("validateConfig explains a missing required setting", () => {
@@ -50,4 +58,5 @@ test("validateConfig rejects invalid port and dependency URL", () => {
 test("validateConfig rejects invalid authentication settings", () => {
   assert.throws(() => validateConfig({ ...validValues, SESSION_IDLE_MINUTES: "0" }), /SESSION_IDLE_MINUTES/u);
   assert.throws(() => validateConfig({ ...validValues, SEED_TEST_USERS: "yes" }), /true или false/u);
+  assert.throws(() => validateConfig({ ...validValues, SEED_BUSINESS_DATA: "yes" }), /true или false/u);
 });

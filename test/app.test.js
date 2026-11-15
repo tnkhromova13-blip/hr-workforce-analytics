@@ -1,18 +1,27 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { createApp } from "../src/app.js";
 import { openAuthDatabase } from "../src/auth/database.js";
 import { createAuthService } from "../src/auth/service.js";
+import { openBusinessDatabase } from "../src/business/database.js";
+import { createBusinessStorage } from "../src/business/storage.js";
 import { createLogger } from "../src/logger.js";
 
 const config = { appName: "HR analytics", appEnv: "test" };
 const silentOutput = { log() {}, warn() {}, error() {} };
 
 async function withServer(run) {
+  const storageDirectory = await mkdtemp(join(tmpdir(), "hr-app-storage-"));
   const database = openAuthDatabase(":memory:", { seedTestUsers: true, now: () => new Date("2026-11-14T09:00:00Z") });
+  const businessDatabase = openBusinessDatabase(":memory:", { now: () => new Date("2026-11-14T09:00:00Z") });
+  const businessStorage = createBusinessStorage(businessDatabase, { storageRoot: storageDirectory, maxFileBytes: 10 * 1024 * 1024 });
+  businessStorage.ensureSyntheticSeed();
   const auth = createAuthService(database);
-  const server = createApp({ config, logger: createLogger("INFO", silentOutput), auth, startedAt: new Date("2026-11-14T09:00:00Z") });
+  const server = createApp({ config, logger: createLogger("INFO", silentOutput), auth, businessStorage, startedAt: new Date("2026-11-14T09:00:00Z") });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
@@ -20,7 +29,9 @@ async function withServer(run) {
     await run(`http://127.0.0.1:${address.port}`);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    businessDatabase.close();
     database.close();
+    await rm(storageDirectory, { recursive: true, force: true });
   }
 }
 
@@ -129,6 +140,33 @@ test("invalid CSRF does not end an active session", async () => {
     assert.equal(rejected.status, 403);
     const stillActive = await fetch(`${baseUrl}/users`, { headers: { cookie } });
     assert.equal(stillActive.status, 200);
+  });
+});
+
+test("HR can inspect and download a stored version while manager is denied", async () => {
+  await withServer(async (baseUrl) => {
+    const loginAs = async (login, password) => fetch(`${baseUrl}/login`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ login, password })
+    });
+    const hrLogin = await loginAs("hr.test", "HrSafe2026Pass");
+    const hrCookie = hrLogin.headers.get("set-cookie").split(";")[0];
+    const storage = await fetch(`${baseUrl}/uploads`, { headers: { cookie: hrCookie } });
+    assert.equal(storage.status, 200);
+    assert.match(await storage.text(), /seed-movement-2026-08-v1/u);
+
+    const original = await fetch(`${baseUrl}/uploads/versions/seed-movement-2026-08-v1/original`, { headers: { cookie: hrCookie } });
+    assert.equal(original.status, 200);
+    assert.match(original.headers.get("content-disposition"), /synthetic-movement-2026-08.json/u);
+    assert.match(await original.text(), /"synthetic": true/u);
+
+    const managerLogin = await loginAs("manager.a.test", "Manager2026Pass");
+    const managerCookie = managerLogin.headers.get("set-cookie").split(";")[0];
+    const denied = await fetch(`${baseUrl}/uploads/versions/seed-movement-2026-08-v1/original`, { headers: { cookie: managerCookie } });
+    assert.equal(denied.status, 403);
+    assert.match(await denied.text(), /Нет доступа/u);
   });
 });
 

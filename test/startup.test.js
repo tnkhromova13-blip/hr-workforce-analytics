@@ -16,7 +16,8 @@ async function tempEnv(contents) {
 }
 
 function envFor(port, extra = "") {
-  return `APP_NAME=HR analytics\nAPP_ENV=test\nHOST=127.0.0.1\nPORT=${port}\nLOG_LEVEL=INFO\nDATABASE_PATH=:memory:\nSESSION_IDLE_MINUTES=30\nSEED_TEST_USERS=true\n${extra}`;
+  const storagePath = join(tmpdir(), `hr-storage-${port}`).replaceAll("\\", "/");
+  return `APP_NAME=HR analytics\nAPP_ENV=test\nHOST=127.0.0.1\nPORT=${port}\nLOG_LEVEL=INFO\nDATABASE_PATH=:memory:\nSESSION_IDLE_MINUTES=30\nSEED_TEST_USERS=true\nBUSINESS_DATABASE_PATH=:memory:\nFILE_STORAGE_PATH=${storagePath}\nMAX_ORIGINAL_FILE_BYTES=10485760\nSEED_BUSINESS_DATA=false\n${extra}`;
 }
 
 test("application starts, serves readiness and can start again after stop", async () => {
@@ -27,6 +28,7 @@ test("application starts, serves readiness and can start again after stop", asyn
     first = await start({ envPath: env.path, processEnv: {}, output: silentOutput });
     assert.equal((await fetch("http://127.0.0.1:43173/health/ready")).status, 200);
     await new Promise((resolve) => first.server.close(resolve));
+    first.businessDatabase.close();
     first.database.close();
     first = null;
 
@@ -35,10 +37,12 @@ test("application starts, serves readiness and can start again after stop", asyn
   } finally {
     if (first) {
       await new Promise((resolve) => first.server.close(resolve));
+      first.businessDatabase.close();
       first.database.close();
     }
     if (second) {
       await new Promise((resolve) => second.server.close(resolve));
+      second.businessDatabase.close();
       second.database.close();
     }
     await env.dispose();
