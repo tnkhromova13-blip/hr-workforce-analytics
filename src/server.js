@@ -5,6 +5,7 @@ import { createAuthService } from "./auth/service.js";
 import { createAdminService } from "./auth/admin.js";
 import { openBusinessDatabase } from "./business/database.js";
 import { createBusinessStorage } from "./business/storage.js";
+import { createWorkforceService } from "./business/workforce.js";
 import { createImportService } from "./import/service.js";
 import { loadConfig } from "./config.js";
 import { createLogger } from "./logger.js";
@@ -54,11 +55,12 @@ export async function start({ envPath = ".env", processEnv = process.env, output
       logger
     });
     const importer = createImportService({ businessStorage, logger });
+    const workforce = createWorkforceService(businessDatabase, { logger });
     if (config.seedBusinessData) businessStorage.ensureSyntheticSeed();
     const integrity = businessStorage.verifyIntegrity();
     logger.info("business_storage_ready", "Бизнес-хранилище готово", { migrations: 2, seedEnabled: config.seedBusinessData, checkedFiles: integrity.checkedFiles });
 
-    const server = createApp({ config, logger, auth, admin, businessStorage, importer });
+    const server = createApp({ config, logger, auth, admin, businessStorage, importer, workforce });
     await new Promise((resolve, reject) => {
       server.once("listening", resolve);
       server.once("error", reject);

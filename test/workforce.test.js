@@ -1,0 +1,65 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { openBusinessDatabase } from "../src/business/database.js";
+import { createBusinessStorage } from "../src/business/storage.js";
+import { createWorkforceService } from "../src/business/workforce.js";
+
+const logger = { info() {}, warning() {}, error() {} };
+
+async function fixture() {
+  const directory = await mkdtemp(join(tmpdir(), "hr-workforce-"));
+  const now = () => new Date("2026-11-15T10:00:00Z");
+  const database = openBusinessDatabase(":memory:", { now });
+  const storage = createBusinessStorage(database, { storageRoot: directory, maxFileBytes: 10 * 1024 * 1024, logger, now });
+  storage.ensureSyntheticSeed();
+  return { directory, database, workforce: createWorkforceService(database, { logger, now }) };
+}
+
+test("dashboard returns published values, comparison and vacancy snapshots", async () => {
+  const context = await fixture();
+  try {
+    const result = context.workforce.getDashboard({ userId: "test-manager-a", role: "MANAGER", departmentCode: "A" }, { scopeCode: "A", periodType: "MONTH", periodId: "2026-09", compareId: "2026-08" });
+    assert.equal(result.metrics.find((item) => item.code === "headcount").value, 50);
+    assert.equal(result.metrics.find((item) => item.code === "turnover").delta, 3);
+    assert.equal(result.metrics.find((item) => item.code === "growth").value, 4);
+    assert.equal(result.vacancies[0].status, "synthetic-closed");
+  } finally { context.database.close(); await rm(context.directory, { recursive: true, force: true }); }
+});
+
+test("manager cannot read another department while director can", async () => {
+  const context = await fixture();
+  try {
+    assert.throws(() => context.workforce.getDashboard({ userId: "manager", role: "MANAGER", departmentCode: "A" }, { scopeCode: "B", periodType: "MONTH", periodId: "2026-09" }), (error) => error.code === "ACCESS_DENIED");
+    const company = context.workforce.getDashboard({ userId: "director", role: "DIRECTOR", departmentCode: null }, { scopeCode: "COMPANY", periodType: "MONTH", periodId: "2026-09" });
+    assert.equal(company.metrics.find((item) => item.code === "headcount").value, 80);
+  } finally { context.database.close(); await rm(context.directory, { recursive: true, force: true }); }
+});
+
+test("manager saves, confirms and reopens a future plan", async () => {
+  const context = await fixture();
+  const manager = { userId: "test-manager-a", role: "MANAGER", departmentCode: "A" };
+  try {
+    const existing = context.workforce.listPlans(manager).find((item) => item.month === "2026-12");
+    const saved = context.workforce.savePlan(manager, { departmentCode: "A", month: "2026-12", plannedHeadcount: "54", expectedVersion: existing.version });
+    assert.equal(saved.state, "PENDING_CONFIRMATION");
+    const confirmed = context.workforce.confirmPlan(manager, { planId: saved.id, expectedVersion: saved.version });
+    assert.equal(confirmed.state, "CONFIRMED");
+    assert.ok(confirmed.confirmed_at);
+    const changed = context.workforce.savePlan(manager, { departmentCode: "A", month: "2026-12", plannedHeadcount: "55", expectedVersion: confirmed.version });
+    assert.equal(changed.state, "PENDING_CONFIRMATION");
+    assert.equal(changed.confirmed_at, null);
+    assert.throws(() => context.workforce.savePlan(manager, { departmentCode: "A", month: "2026-12", plannedHeadcount: "56", expectedVersion: confirmed.version }), (error) => error.code === "VERSION_CONFLICT");
+  } finally { context.database.close(); await rm(context.directory, { recursive: true, force: true }); }
+});
+
+test("director cannot mutate plans and invalid input preserves the saved value", async () => {
+  const context = await fixture();
+  try {
+    assert.throws(() => context.workforce.savePlan({ userId: "director", role: "DIRECTOR", departmentCode: null }, { departmentCode: "A", month: "2026-12", plannedHeadcount: "60", expectedVersion: 1 }), (error) => error.code === "ACCESS_DENIED");
+    assert.throws(() => context.workforce.savePlan({ userId: "test-manager-a", role: "MANAGER", departmentCode: "A" }, { departmentCode: "A", month: "2026-12", plannedHeadcount: "", expectedVersion: 1 }), (error) => error.code === "INVALID_HEADCOUNT");
+    assert.equal(context.workforce.listPlans({ role: "MANAGER", departmentCode: "A" }).find((item) => item.month === "2026-12").planned_headcount, 52);
+  } finally { context.database.close(); await rm(context.directory, { recursive: true, force: true }); }
+});

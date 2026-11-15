@@ -253,10 +253,38 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
         vacancies: [{ vacancyId: "SYN-001", departmentCode: "A", snapshotMonth: "2026-08", openedOn: "2026-08-01", plannedCloseOn: "2026-08-31", status: "synthetic-open" }]
       });
     }
+    if (!database.prepare("SELECT 1 FROM upload_versions WHERE id = ?").get("seed-cross-role-2026-v1")) {
+      const metrics = [];
+      const rows = [
+        ["A", "2026-08", 48, 5, 3, 12, 2, 96, 5], ["A", "2026-09", 50, 4, 2, 15, 4, 97, 4],
+        ["B", "2026-08", 29, 1, 2, 6.8, -1, 94, 3], ["B", "2026-09", 30, 3, 2, 6.5, 0, 95, 2],
+        ["COMPANY", "2026-08", 77, 6, 5, 10, 1, 95, 8], ["COMPANY", "2026-09", 80, 7, 4, 12, 4, 96, 6]
+      ];
+      const definitions = [["headcount", 2, "people"], ["hires", 3, "people"], ["dismissals", 4, "people"], ["turnover", 5, "percent"], ["growth", 6, "people"], ["staffing", 7, "percent"], ["vacancies", 8, "count"]];
+      for (const row of rows) for (const [metricCode, index, unit] of definitions) metrics.push({ scopeCode: row[0], metricCode, periodType: "MONTH", periodId: row[1], value: row[index], unit });
+      createUploadVersion({
+        uploadId: "seed-cross-role-2026", versionId: "seed-cross-role-2026-v1", fileId: "seed-cross-role-file-v1",
+        sourceType: "movement", originalFilename: "synthetic-cross-role-2026.json",
+        content: Buffer.from(JSON.stringify({ synthetic: true, rows, growthMeaning: "change_from_year_start" }, null, 2)),
+        periods: ["2026-08", "2026-09"], isSynthetic: true, unverifiedFields, createdBy: "test-hr", metrics
+      });
+    }
+    if (!database.prepare("SELECT 1 FROM upload_versions WHERE id = ?").get("seed-vacancies-2026-09-v1")) {
+      createUploadVersion({
+        uploadId: "seed-vacancies-2026-09", versionId: "seed-vacancies-2026-09-v1", fileId: "seed-vacancies-file-2026-09",
+        sourceType: "vacancy_registry", originalFilename: "synthetic-vacancies-2026-09.json",
+        content: Buffer.from(JSON.stringify({ synthetic: true, period: "2026-09", vacancy: "SYN-001", status: "closed" })),
+        periods: ["2026-09"], isSynthetic: true, unverifiedFields, createdBy: "test-hr",
+        vacancies: [{ vacancyId: "SYN-001", departmentCode: "A", snapshotMonth: "2026-09", openedOn: "2026-08-01", plannedCloseOn: "2026-08-31", actualCloseOn: "2026-09-05", status: "synthetic-closed" }]
+      });
+    }
     database.prepare(`
       INSERT OR IGNORE INTO plans (id, department_code, month, planned_headcount, state, version, author_id, updated_at)
       VALUES ('seed-plan-a-2026-09', 'A', '2026-09', 50, 'PENDING_CONFIRMATION', 1, 'test-manager-a', ?)
     `).run(now().toISOString());
+    database.prepare(`INSERT OR IGNORE INTO plans (id, department_code, month, planned_headcount, state, version, author_id, updated_at)
+      VALUES ('seed-plan-a-2026-12', 'A', '2026-12', 52, 'PENDING_CONFIRMATION', 1, 'test-manager-a', ?)`)
+      .run(now().toISOString());
   }
 
   return { createUploadVersion, readOriginal, getSummary, verifyIntegrity, ensureSyntheticSeed, storagePath, getImportMapping, saveImportMapping, classifyMetrics };

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
-import { errorPage, homePath, importMappingPage, importPreviewPage, loginPage, passwordPage, recoveryPage, storagePage, userFormPage, usersPage, workspacePage } from "./auth/views.js";
+import { dashboardPage, errorPage, homePath, importMappingPage, importPreviewPage, loginPage, passwordPage, planningPage, recoveryPage, storagePage, userFormPage, usersPage, workspacePage } from "./auth/views.js";
 import { createMovementTemplate } from "./import/xlsx.js";
 
 const publicAssets = new Map([
@@ -130,7 +130,7 @@ function isAllowed(session, path, url) {
   return true;
 }
 
-export function createApp({ config, logger, auth, admin, businessStorage, importer, startedAt = new Date() }) {
+export function createApp({ config, logger, auth, admin, businessStorage, importer, workforce, startedAt = new Date() }) {
   const readyPage = readyTemplate
     .replaceAll("{{APP_NAME}}", config.appName)
     .replaceAll("{{APP_ENV}}", config.appEnv);
@@ -319,6 +319,27 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
       return;
     }
 
+    const requester = { userId: session.user_id, role: session.role, departmentCode: session.department_code };
+    if (new Set(["GET", "HEAD"]).has(method) && path === "/dashboard") {
+      const departments = workforce.listDepartments(requester);
+      const scopeCode = url.searchParams.get("department") || (session.role === "MANAGER" ? session.department_code : "COMPANY");
+      try {
+        const dashboard = workforce.getDashboard(requester, { scopeCode, periodType: url.searchParams.get("periodType") || "MONTH", periodId: url.searchParams.get("period") || "2026-08", compareId: url.searchParams.get("compare") || "" });
+        send(response, 200, "text/html; charset=utf-8", dashboardPage({ appName: config.appName, session, dashboard, departments, flash: url.searchParams.get("passwordChanged") === "1" ? "Пароль успешно изменён" : "" }), requestId, method);
+      } catch (error) {
+        logger.warning("dashboard_rejected", "Запрос дашборда отклонён", { requestId, userId: session.user_id, code: error.code });
+        send(response, error.statusCode || 422, "text/html; charset=utf-8", errorPage({ appName: config.appName, statusCode: error.statusCode || 422, title: error.statusCode === 403 ? "Нет доступа" : "Не удалось показать данные", message: error.message, requestId, signedIn: true }), requestId, method);
+      }
+      return;
+    }
+
+    const nextMonth = () => { const date = new Date(); date.setUTCDate(1); date.setUTCMonth(date.getUTCMonth() + 1); return date.toISOString().slice(0, 7); };
+    if (new Set(["GET", "HEAD"]).has(method) && path === "/planning") {
+      const plans = workforce.listPlans(requester);
+      send(response, 200, "text/html; charset=utf-8", planningPage({ appName: config.appName, session, plans, nextMonth: nextMonth(), flash: url.searchParams.get("message") || "", error: url.searchParams.get("error") || "" }), requestId, method);
+      return;
+    }
+
     const requireHr = () => {
       if (session.role === "HR") return true;
       logger.warning("access_denied", "Отказ в доступе к инструментам HR", { requestId, userId: session.user_id, role: session.role, path });
@@ -326,6 +347,20 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
       return false;
     };
     const csrfForm = async () => { const form = await readForm(request); if (!auth.isCsrfValid(session, form.get("csrf"))) { const error = new Error("Обновите страницу и повторите действие"); error.statusCode = 403; throw error; } return form; };
+
+    if (method === "POST" && path === "/planning/save") {
+      const form = await csrfForm();
+      try { workforce.savePlan(requester, { departmentCode: form.get("departmentCode"), month: form.get("month"), plannedHeadcount: form.get("plannedHeadcount"), expectedVersion: form.get("expectedVersion") }); redirect(response, `/planning?message=${encodeURIComponent("План сохранён и ожидает подтверждения")}`, requestId); }
+      catch (error) { logger.warning("plan_action_rejected", "Сохранение плана отклонено", { requestId, userId: session.user_id, code: error.code }); redirect(response, `/planning?error=${encodeURIComponent(error.message)}`, requestId); }
+      return;
+    }
+    const confirmMatch = path.match(/^\/planning\/([^/]+)\/confirm$/u);
+    if (method === "POST" && confirmMatch) {
+      const form = await csrfForm();
+      try { workforce.confirmPlan(requester, { planId: decodeURIComponent(confirmMatch[1]), expectedVersion: form.get("expectedVersion") }); redirect(response, `/planning?message=${encodeURIComponent("План подтверждён")}`, requestId); }
+      catch (error) { logger.warning("plan_action_rejected", "Подтверждение плана отклонено", { requestId, userId: session.user_id, code: error.code }); redirect(response, `/planning?error=${encodeURIComponent(error.message)}`, requestId); }
+      return;
+    }
 
     if (new Set(["GET", "HEAD"]).has(method) && path === "/users") {
       if (!requireHr()) return;

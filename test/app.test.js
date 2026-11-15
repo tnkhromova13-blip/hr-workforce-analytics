@@ -10,6 +10,7 @@ import { createAuthService } from "../src/auth/service.js";
 import { createAdminService } from "../src/auth/admin.js";
 import { openBusinessDatabase } from "../src/business/database.js";
 import { createBusinessStorage } from "../src/business/storage.js";
+import { createWorkforceService } from "../src/business/workforce.js";
 import { createImportService } from "../src/import/service.js";
 import { createMovementTemplate } from "../src/import/xlsx.js";
 import { createLogger } from "../src/logger.js";
@@ -27,7 +28,8 @@ async function withServer(run) {
   const logger = createLogger("INFO", silentOutput);
   const admin = createAdminService(database);
   const importer = createImportService({ businessStorage, logger });
-  const server = createApp({ config, logger, auth, admin, businessStorage, importer, startedAt: new Date("2026-11-14T09:00:00Z") });
+  const workforce = createWorkforceService(businessDatabase, { logger, now: () => new Date("2026-11-14T09:00:00Z") });
+  const server = createApp({ config, logger, auth, admin, businessStorage, importer, workforce, startedAt: new Date("2026-11-14T09:00:00Z") });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
@@ -285,5 +287,39 @@ test("HR completes upload, mapping, preview and publication through HTTP", async
     assert.equal(published.status, 303);
     const history = await fetch(`${baseUrl}${published.headers.get("location")}`, { headers: { cookie } });
     assert.match(await history.text(), /acceptance.xlsx/u);
+  });
+});
+
+test("three roles complete the dashboard and plan confirmation scenario", async () => {
+  await withServer(async (baseUrl) => {
+    const loginAs = async (login, password) => fetch(`${baseUrl}/login`, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ login, password }) });
+    const managerLogin = await loginAs("manager.a.test", "Manager2026Pass");
+    const managerCookie = managerLogin.headers.get("set-cookie").split(";")[0];
+    const dashboard = await fetch(`${baseUrl}/dashboard?department=A&period=2026-09&compare=2026-08`, { headers: { cookie: managerCookie } });
+    const dashboardHtml = await dashboard.text();
+    assert.match(dashboardHtml, /Прирост с начала года/u);
+    assert.match(dashboardHtml, /\+3 п\. п\./u);
+    assert.match(dashboardHtml, /synthetic-closed/u);
+
+    const planning = await fetch(`${baseUrl}/planning`, { headers: { cookie: managerCookie } });
+    const planningHtml = await planning.text();
+    const csrf = planningHtml.match(/name="csrf" value="([^"]+)"/u)?.[1];
+    const planId = planningHtml.match(/action="\/planning\/([^/]+)\/confirm"/u)?.[1];
+    const version = planningHtml.match(new RegExp(`action="/planning/${planId}/confirm"[\\s\\S]*?name="expectedVersion" value="(\\d+)"`, "u"))?.[1];
+    assert.ok(csrf && planId && version);
+    const confirmed = await fetch(`${baseUrl}/planning/${planId}/confirm`, { method: "POST", redirect: "manual", headers: { cookie: managerCookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ csrf, expectedVersion: version }) });
+    assert.equal(confirmed.status, 303);
+
+    const directorLogin = await loginAs("director.test", "Director2026Pass");
+    const directorCookie = directorLogin.headers.get("set-cookie").split(";")[0];
+    const directorPlanning = await fetch(`${baseUrl}/planning`, { headers: { cookie: directorCookie } });
+    const directorHtml = await directorPlanning.text();
+    assert.match(directorHtml, /Подтверждён/u);
+    assert.doesNotMatch(directorHtml, />Подтвердить</u);
+
+    const hrLogin = await loginAs("hr.test", "HrSafe2026Pass");
+    const hrCookie = hrLogin.headers.get("set-cookie").split(";")[0];
+    const hrPlanning = await fetch(`${baseUrl}/planning`, { headers: { cookie: hrCookie } });
+    assert.match(await hrPlanning.text(), /Подтверждён/u);
   });
 });

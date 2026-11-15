@@ -102,10 +102,10 @@ test("synthetic seed is idempotent and marks unverified fields", async () => {
     context.storage.ensureSyntheticSeed();
     context.storage.ensureSyntheticSeed();
     const summary = context.storage.getSummary({ userId: "test-hr", role: "HR" });
-    assert.equal(summary.counts.upload_versions, 2);
-    assert.equal(summary.counts.metric_values, 5);
-    assert.equal(summary.counts.vacancy_snapshots, 1);
-    assert.equal(summary.counts.plans, 1);
+    assert.equal(summary.counts.upload_versions, 4);
+    assert.equal(summary.counts.metric_values, 47);
+    assert.equal(summary.counts.vacancy_snapshots, 2);
+    assert.equal(summary.counts.plans, 2);
     assert.ok(summary.versions.every((version) => version.is_synthetic === 1 && version.unverifiedFields.includes("real_headers")));
   } finally {
     context.database.close();
