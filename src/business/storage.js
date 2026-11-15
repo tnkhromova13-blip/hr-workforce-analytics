@@ -72,6 +72,12 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
     validateInput(input, maxFileBytes);
     const createdAt = now().toISOString();
     const uploadId = input.uploadId || randomUUID();
+    const existingUpload = database.prepare("SELECT id, source_type FROM uploads WHERE id = ?").get(uploadId);
+    if (input.correctionReason && input.uploadId && !existingUpload) throw new BusinessStorageError("UPLOAD_NOT_FOUND", "Исходная загрузка для исправления не найдена", 404);
+    if (existingUpload && existingUpload.source_type !== input.sourceType) throw new BusinessStorageError("SOURCE_CONFLICT", "Тип источника исправления не совпадает", 409);
+    const nextVersion = existingUpload
+      ? database.prepare("SELECT COALESCE(MAX(version_number), 0) + 1 AS number FROM upload_versions WHERE upload_id = ?").get(uploadId).number
+      : 1;
     const versionId = input.versionId || randomUUID();
     const fileId = input.fileId || randomUUID();
     const extension = /^\.[a-z0-9]{1,10}$/u.test(extname(input.originalFilename).toLowerCase())
@@ -89,14 +95,14 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
     try {
       database.exec("BEGIN IMMEDIATE");
       transactionStarted = true;
-      database.prepare(`
-        INSERT INTO uploads (id, source_type, status, periods_json, is_synthetic, unverified_fields_json, created_by, created_at)
-        VALUES (?, ?, 'ACCEPTED', ?, ?, ?, ?, ?)
-      `).run(uploadId, input.sourceType, JSON.stringify(input.periods || []), input.isSynthetic ? 1 : 0, JSON.stringify(input.unverifiedFields || []), input.createdBy, createdAt);
+      if (!existingUpload) database.prepare(`
+          INSERT INTO uploads (id, source_type, status, periods_json, is_synthetic, unverified_fields_json, created_by, created_at)
+          VALUES (?, ?, 'ACCEPTED', ?, ?, ?, ?, ?)
+        `).run(uploadId, input.sourceType, JSON.stringify(input.periods || []), input.isSynthetic ? 1 : 0, JSON.stringify(input.unverifiedFields || []), input.createdBy, createdAt);
       database.prepare(`
         INSERT INTO upload_versions (id, upload_id, version_number, correction_reason, created_by, created_at)
         VALUES (?, ?, ?, ?, ?, ?)
-      `).run(versionId, uploadId, input.versionNumber || 1, input.correctionReason || null, input.createdBy, createdAt);
+      `).run(versionId, uploadId, input.versionNumber || nextVersion, input.correctionReason || null, input.createdBy, createdAt);
       database.prepare(`
         INSERT INTO original_files (id, version_id, storage_key, original_filename, size_bytes, checksum_sha256, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -164,7 +170,7 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
     if (requester.role !== "HR") throw new BusinessStorageError("ACCESS_DENIED", "Хранилище доступно только HR", 403);
     const counts = Object.fromEntries(["uploads", "upload_versions", "original_files", "metric_values", "vacancy_snapshots", "plans"].map((table) => [table, database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count]));
     const versions = database.prepare(`
-      SELECT v.id, v.version_number, v.created_at, u.source_type, u.is_synthetic,
+      SELECT v.id, v.upload_id, v.version_number, v.correction_reason, v.created_at, u.source_type, u.is_synthetic,
              u.periods_json, u.unverified_fields_json, f.original_filename, f.size_bytes
       FROM upload_versions v JOIN uploads u ON u.id = v.upload_id
       JOIN original_files f ON f.version_id = v.id
@@ -182,6 +188,29 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
       }
     }
     return { checkedFiles: files.length };
+  }
+
+  function getImportMapping(sourceType) {
+    return Object.fromEntries(database.prepare("SELECT source_header, target_field FROM import_mappings WHERE source_type = ?").all(sourceType).map((row) => [row.source_header, row.target_field]));
+  }
+
+  function saveImportMapping(sourceType, mapping, userId) {
+    const statement = database.prepare(`INSERT INTO import_mappings (source_type, source_header, target_field, updated_by, updated_at)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT(source_type, source_header) DO UPDATE SET target_field = excluded.target_field, updated_by = excluded.updated_by, updated_at = excluded.updated_at`);
+    database.exec("BEGIN IMMEDIATE");
+    try { for (const [source, target] of Object.entries(mapping)) statement.run(sourceType, source, target, userId, now().toISOString()); database.exec("COMMIT"); }
+    catch (error) { database.exec("ROLLBACK"); throw error; }
+  }
+
+  function classifyMetrics(metrics) {
+    const lookup = database.prepare(`SELECT m.value, m.unit, v.upload_id, v.version_number FROM metric_values m JOIN upload_versions v ON v.id = m.version_id
+      WHERE m.scope_code = ? AND m.metric_code = ? AND m.period_type = ? AND m.period_id = ? ORDER BY v.created_at DESC, v.version_number DESC LIMIT 1`);
+    const details = metrics.map((metric) => {
+      const current = lookup.get(metric.scopeCode, metric.metricCode, metric.periodType, metric.periodId);
+      const state = !current ? "ADDED" : current.value === metric.value && current.unit === metric.unit ? "SKIPPED" : "UPDATED";
+      return { ...metric, state, previousValue: current?.value ?? null, previousUploadId: current?.upload_id ?? null };
+    });
+    return { details, added: details.filter((item) => item.state === "ADDED").length, updated: details.filter((item) => item.state === "UPDATED").length, skipped: details.filter((item) => item.state === "SKIPPED").length };
   }
 
   function ensureSyntheticSeed() {
@@ -230,5 +259,5 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
     `).run(now().toISOString());
   }
 
-  return { createUploadVersion, readOriginal, getSummary, verifyIntegrity, ensureSyntheticSeed, storagePath };
+  return { createUploadVersion, readOriginal, getSummary, verifyIntegrity, ensureSyntheticSeed, storagePath, getImportMapping, saveImportMapping, classifyMetrics };
 }

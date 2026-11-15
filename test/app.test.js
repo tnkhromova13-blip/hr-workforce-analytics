@@ -7,8 +7,11 @@ import { test } from "node:test";
 import { createApp } from "../src/app.js";
 import { openAuthDatabase } from "../src/auth/database.js";
 import { createAuthService } from "../src/auth/service.js";
+import { createAdminService } from "../src/auth/admin.js";
 import { openBusinessDatabase } from "../src/business/database.js";
 import { createBusinessStorage } from "../src/business/storage.js";
+import { createImportService } from "../src/import/service.js";
+import { createMovementTemplate } from "../src/import/xlsx.js";
 import { createLogger } from "../src/logger.js";
 
 const config = { appName: "HR analytics", appEnv: "test" };
@@ -21,7 +24,10 @@ async function withServer(run) {
   const businessStorage = createBusinessStorage(businessDatabase, { storageRoot: storageDirectory, maxFileBytes: 10 * 1024 * 1024 });
   businessStorage.ensureSyntheticSeed();
   const auth = createAuthService(database);
-  const server = createApp({ config, logger: createLogger("INFO", silentOutput), auth, businessStorage, startedAt: new Date("2026-11-14T09:00:00Z") });
+  const logger = createLogger("INFO", silentOutput);
+  const admin = createAdminService(database);
+  const importer = createImportService({ businessStorage, logger });
+  const server = createApp({ config, logger, auth, admin, businessStorage, importer, startedAt: new Date("2026-11-14T09:00:00Z") });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
@@ -252,5 +258,32 @@ test("known and unknown login receive the same invalid-credential message", asyn
     assert.equal(unknown.status, 401);
     assert.match(await known.text(), /Неверный логин или пароль/u);
     assert.match(await unknown.text(), /Неверный логин или пароль/u);
+  });
+});
+
+test("HR completes upload, mapping, preview and publication through HTTP", async () => {
+  await withServer(async (baseUrl) => {
+    const login = await fetch(`${baseUrl}/login`, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ login: "hr.test", password: "HrSafe2026Pass" }) });
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+    const uploads = await fetch(`${baseUrl}/uploads`, { headers: { cookie } });
+    const csrf = (await uploads.text()).match(/name="csrf" value="([^"]+)"/u)?.[1];
+    const multipart = new FormData(); multipart.set("csrf", csrf); multipart.set("period", "2026-10"); multipart.set("file", new Blob([createMovementTemplate("2026-10")]), "acceptance.xlsx");
+    const mappingResponse = await fetch(`${baseUrl}/uploads/preview`, { method: "POST", headers: { cookie }, body: multipart });
+    assert.equal(mappingResponse.status, 200);
+    const mappingHtml = await mappingResponse.text();
+    assert.match(mappingHtml, /Сопоставьте столбцы/u);
+    const draftId = mappingHtml.match(/name="draftId" value="([^"]+)"/u)?.[1];
+    const headers = ["Код подразделения", "Период", "Численность", "Приёмы", "Увольнения", "Текучесть", "Прирост"];
+    const mappingForm = new URLSearchParams({ csrf, draftId, headerCount: String(headers.length) });
+    headers.forEach((header, index) => { mappingForm.set(`header_${index}`, header); mappingForm.set(`map_${index}`, header); });
+    const previewResponse = await fetch(`${baseUrl}/uploads/mapping`, { method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" }, body: mappingForm });
+    assert.equal(previewResponse.status, 200);
+    const previewHtml = await previewResponse.text();
+    assert.match(previewHtml, /Добавлено значений/u);
+    const previewId = previewHtml.match(/name="previewId" value="([^"]+)"/u)?.[1];
+    const published = await fetch(`${baseUrl}/uploads/publish`, { method: "POST", redirect: "manual", headers: { cookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ csrf, previewId, uploadId: "", correctionReason: "" }) });
+    assert.equal(published.status, 303);
+    const history = await fetch(`${baseUrl}${published.headers.get("location")}`, { headers: { cookie } });
+    assert.match(await history.text(), /acceptance.xlsx/u);
   });
 });

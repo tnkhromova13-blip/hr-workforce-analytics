@@ -91,6 +91,29 @@ const MIGRATION = `
     blocked_until TEXT,
     updated_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS admin_audit (
+    id TEXT PRIMARY KEY,
+    actor_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target_id TEXT,
+    details_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS admin_audit_created_idx ON admin_audit(created_at DESC);
+  CREATE TABLE IF NOT EXISTS recovery_requests (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    status TEXT NOT NULL CHECK (status IN ('OPEN', 'RESOLVED', 'CLOSED')),
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS recovery_requests_open_idx ON recovery_requests(user_id) WHERE status = 'OPEN';
+  CREATE TABLE IF NOT EXISTS auth_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_by TEXT,
+    updated_at TEXT NOT NULL
+  );
 `;
 
 export function openAuthDatabase(databasePath, { seedTestUsers = false, now = () => new Date() } = {}) {
@@ -102,6 +125,8 @@ export function openAuthDatabase(databasePath, { seedTestUsers = false, now = ()
   try {
     database.exec(MIGRATION);
     database.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?)").run(now().toISOString());
+    database.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?)").run(now().toISOString());
+    database.prepare("INSERT OR IGNORE INTO auth_settings (key, value, updated_at) VALUES ('session_idle_minutes', '30', ?)").run(now().toISOString());
     database.exec("COMMIT");
   } catch (error) {
     database.exec("ROLLBACK");

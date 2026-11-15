@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
-import { errorPage, homePath, loginPage, passwordPage, storagePage, workspacePage } from "./auth/views.js";
+import { errorPage, homePath, importMappingPage, importPreviewPage, loginPage, passwordPage, recoveryPage, storagePage, userFormPage, usersPage, workspacePage } from "./auth/views.js";
+import { createMovementTemplate } from "./import/xlsx.js";
 
 const publicAssets = new Map([
   ["/app.css", ["text/css; charset=utf-8", readFileSync(fileURLToPath(new URL("./public/styles.css", import.meta.url)), "utf8")]],
@@ -80,6 +81,28 @@ async function readForm(request) {
   return new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
 }
 
+async function readMultipart(request) {
+  const contentType = request.headers["content-type"] || "";
+  const boundary = contentType.match(/boundary=(?:"([^"]+)"|([^;]+))/u)?.[1] || contentType.match(/boundary=(?:"([^"]+)"|([^;]+))/u)?.[2];
+  if (!contentType.startsWith("multipart/form-data") || !boundary) { const error = new Error("Ожидается форма с файлом"); error.statusCode = 415; throw error; }
+  const declared = Number(request.headers["content-length"] || 0);
+  if (declared > 11 * 1024 * 1024) { const error = new Error("Файл превышает 10 МиБ"); error.statusCode = 413; throw error; }
+  const chunks = []; let size = 0;
+  for await (const chunk of request) { size += chunk.length; if (size > 11 * 1024 * 1024) { const error = new Error("Файл превышает 10 МиБ"); error.statusCode = 413; throw error; } chunks.push(chunk); }
+  const body = Buffer.concat(chunks); const delimiter = Buffer.from(`--${boundary}`); const fields = {}; let file = null; let cursor = body.indexOf(delimiter);
+  while (cursor >= 0) {
+    const next = body.indexOf(delimiter, cursor + delimiter.length); if (next < 0) break;
+    const part = body.subarray(cursor + delimiter.length + 2, next - 2); const headerEnd = part.indexOf(Buffer.from("\r\n\r\n"));
+    if (headerEnd >= 0) {
+      const header = part.subarray(0, headerEnd).toString("utf8"); const content = part.subarray(headerEnd + 4);
+      const name = header.match(/name="([^"]+)"/u)?.[1]; const filename = header.match(/filename="([^"]*)"/u)?.[1];
+      if (name && filename !== undefined) file = { name, filename, content }; else if (name) fields[name] = content.toString("utf8");
+    }
+    cursor = next;
+  }
+  return { fields, file };
+}
+
 function validateLoginForm(form) {
   const login = form.get("login")?.trim() || "";
   const password = form.get("password") || "";
@@ -107,11 +130,12 @@ function isAllowed(session, path, url) {
   return true;
 }
 
-export function createApp({ config, logger, auth, businessStorage, startedAt = new Date() }) {
+export function createApp({ config, logger, auth, admin, businessStorage, importer, startedAt = new Date() }) {
   const readyPage = readyTemplate
     .replaceAll("{{APP_NAME}}", config.appName)
     .replaceAll("{{APP_ENV}}", config.appEnv);
   const secureCookie = config.appEnv === "production";
+  const secretFlashes = new Map();
 
   return createServer((request, response) => {
     void handleRequest(request, response).catch((error) => {
@@ -188,6 +212,15 @@ export function createApp({ config, logger, auth, businessStorage, startedAt = n
       }
       send(response, 200, "text/html; charset=utf-8", loginPage({ appName: config.appName }), requestId, method);
       return;
+    }
+
+    if (new Set(["GET", "HEAD"]).has(method) && path === "/forgot-password") {
+      send(response, 200, "text/html; charset=utf-8", recoveryPage({ appName: config.appName, sent: url.searchParams.get("sent") === "1" }), requestId, method); return;
+    }
+    if (method === "POST" && path === "/forgot-password") {
+      const form = await readForm(request); admin.requestRecovery(form.get("identifier") || "");
+      logger.info("recovery_requested", "Запрос восстановления принят", { requestId });
+      redirect(response, "/forgot-password?sent=1", requestId); return;
     }
 
     if (method === "POST" && path === "/login") {
@@ -286,6 +319,44 @@ export function createApp({ config, logger, auth, businessStorage, startedAt = n
       return;
     }
 
+    const requireHr = () => {
+      if (session.role === "HR") return true;
+      logger.warning("access_denied", "Отказ в доступе к инструментам HR", { requestId, userId: session.user_id, role: session.role, path });
+      send(response, 403, "text/html; charset=utf-8", errorPage({ appName: config.appName, statusCode: 403, title: "Нет доступа", message: "Этот раздел доступен только HR", requestId, signedIn: true }), requestId, method);
+      return false;
+    };
+    const csrfForm = async () => { const form = await readForm(request); if (!auth.isCsrfValid(session, form.get("csrf"))) { const error = new Error("Обновите страницу и повторите действие"); error.statusCode = 403; throw error; } return form; };
+
+    if (new Set(["GET", "HEAD"]).has(method) && path === "/users") {
+      if (!requireHr()) return;
+      const flashToken = url.searchParams.get("flash"); const temporaryPassword = flashToken ? secretFlashes.get(flashToken) || "" : ""; if (flashToken) secretFlashes.delete(flashToken);
+      send(response, 200, "text/html; charset=utf-8", usersPage({ appName: config.appName, session, users: admin.listUsers(Object.fromEntries(url.searchParams)), notifications: admin.getNotifications(), audit: admin.getAudit(), idleMinutes: admin.getIdleMinutes(), flash: url.searchParams.get("message") || "", error: url.searchParams.get("error") || "", temporaryPassword }), requestId, method); return;
+    }
+    if (new Set(["GET", "HEAD"]).has(method) && path === "/users/new") {
+      if (!requireHr()) return; send(response, 200, "text/html; charset=utf-8", userFormPage({ appName: config.appName, session }), requestId, method); return;
+    }
+    if (method === "POST" && path === "/users/new") {
+      if (!requireHr()) return; const form = await csrfForm();
+      try { const result = admin.createUser(session.user_id, Object.fromEntries(form)); const flashToken = randomUUID(); secretFlashes.set(flashToken, result.temporaryPassword); logger.info("admin_user_created", "Пользователь создан", { requestId, actorId: session.user_id, targetId: result.user.id }); redirect(response, `/users?message=${encodeURIComponent("Пользователь создан")}&flash=${flashToken}`, requestId); }
+      catch (error) { logger.warning("admin_action_rejected", "Создание пользователя отклонено", { requestId, code: error.code }); send(response, error.statusCode || 422, "text/html; charset=utf-8", userFormPage({ appName: config.appName, session, user: { first_name: form.get("firstName"), last_name: form.get("lastName"), email: form.get("email"), login: form.get("login"), role: form.get("role"), department_code: form.get("departmentCode") }, errors: error.field ? { [error.field]: error.message } : {}, message: error.field ? "" : error.message }), requestId); } return;
+    }
+    if (method === "POST" && path === "/users/settings") { if (!requireHr()) return; const form = await csrfForm(); try { admin.updateIdleMinutes(session.user_id, Number(form.get("idleMinutes"))); logger.info("admin_setting_updated", "Настройка сеанса изменена", { requestId, actorId: session.user_id }); redirect(response, `/users?message=${encodeURIComponent("Настройка сеанса сохранена")}`, requestId); } catch (error) { logger.warning("admin_action_rejected", "Настройка сеанса отклонена", { requestId, code: error.code }); redirect(response, `/users?error=${encodeURIComponent(error.message)}`, requestId); } return; }
+    const userEdit = path.match(/^\/users\/([^/]+)$/u);
+    if (new Set(["GET", "HEAD"]).has(method) && userEdit) { if (!requireHr()) return; const user = admin.getUser(decodeURIComponent(userEdit[1])); if (!user) { send(response, 404, "text/html; charset=utf-8", errorPage({ appName: config.appName, statusCode: 404, title: "Пользователь не найден", message: "Запись отсутствует", requestId, signedIn: true }), requestId, method); return; } send(response, 200, "text/html; charset=utf-8", userFormPage({ appName: config.appName, session, user }), requestId, method); return; }
+    if (method === "POST" && userEdit) { if (!requireHr()) return; const form = await csrfForm(); try { admin.updateUser(session.user_id, decodeURIComponent(userEdit[1]), Object.fromEntries(form)); logger.info("admin_user_updated", "Пользователь изменён", { requestId, actorId: session.user_id, targetId: userEdit[1] }); redirect(response, `/users?message=${encodeURIComponent("Изменения сохранены")}`, requestId); } catch (error) { logger.warning("admin_action_rejected", "Изменение пользователя отклонено", { requestId, code: error.code }); send(response, error.statusCode || 422, "text/html; charset=utf-8", userFormPage({ appName: config.appName, session, user: { id: decodeURIComponent(userEdit[1]), first_name: form.get("firstName"), last_name: form.get("lastName"), email: form.get("email"), login: form.get("login"), role: form.get("role"), department_code: form.get("departmentCode") }, errors: error.field ? { [error.field]: error.message } : {}, message: error.field ? "" : error.message }), requestId); } return; }
+    const userAction = path.match(/^\/users\/([^/]+)\/(archive|restore|reset)$/u);
+    if (method === "POST" && userAction) { if (!requireHr()) return; await csrfForm(); try { const id = decodeURIComponent(userAction[1]); const result = userAction[2] === "archive" ? admin.archiveUser(session.user_id, id) : userAction[2] === "restore" ? admin.restoreUser(session.user_id, id) : admin.resetPassword(session.user_id, id); const temporaryPassword = result?.temporaryPassword || ""; const flashToken = temporaryPassword ? randomUUID() : ""; if (flashToken) secretFlashes.set(flashToken, temporaryPassword); logger.info("admin_user_action", "Административное действие выполнено", { requestId, actorId: session.user_id, targetId: id, action: userAction[2] }); redirect(response, `/users?message=${encodeURIComponent("Действие выполнено")}${flashToken ? `&flash=${flashToken}` : ""}`, requestId); } catch (error) { logger.warning("admin_action_rejected", "Административное действие отклонено", { requestId, code: error.code }); redirect(response, `/users?error=${encodeURIComponent(error.message)}`, requestId); } return; }
+
+    if (new Set(["GET", "HEAD"]).has(method) && path === "/uploads/template") { if (!requireHr()) return; const template = createMovementTemplate(); send(response, 200, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", template, requestId, method, { "content-disposition": "attachment; filename=movement-template.xlsx" }); return; }
+    if (method === "POST" && path === "/uploads/preview") {
+      if (!requireHr()) return; const multipart = await readMultipart(request);
+      if (!auth.isCsrfValid(session, multipart.fields.csrf)) { send(response, 403, "text/html; charset=utf-8", errorPage({ appName: config.appName, statusCode: 403, title: "Действие отклонено", message: "Обновите страницу и повторите проверку", requestId, signedIn: true }), requestId); return; }
+      try { const draft = importer.inspect({ content: multipart.file?.content, filename: multipart.file?.filename || "", period: multipart.fields.period || "", userId: session.user_id }); send(response, 200, "text/html; charset=utf-8", importMappingPage({ appName: config.appName, session, draft }), requestId); }
+      catch (error) { logger.warning("import_preview_rejected", "Предпросмотр импорта отклонён", { requestId, code: error.code }); send(response, error.statusCode || 422, "text/html; charset=utf-8", importPreviewPage({ appName: config.appName, session, error: error.message, rowErrors: error.details?.rowErrors || [] }), requestId); } return;
+    }
+    if (method === "POST" && path === "/uploads/mapping") { if (!requireHr()) return; const form = await csrfForm(); const mapping = {}; for (let index = 0; index < Number(form.get("headerCount") || 0); index += 1) mapping[form.get(`header_${index}`)] = form.get(`map_${index}`); try { const preview = importer.previewDraft({ draftId: form.get("draftId"), userId: session.user_id, mapping }); send(response, 200, "text/html; charset=utf-8", importPreviewPage({ appName: config.appName, session, preview }), requestId); } catch (error) { logger.warning("import_mapping_rejected", "Сопоставление или данные отклонены", { requestId, code: error.code }); send(response, error.statusCode || 422, "text/html; charset=utf-8", importPreviewPage({ appName: config.appName, session, error: error.message, rowErrors: error.details?.rowErrors || [] }), requestId); } return; }
+    if (method === "POST" && path === "/uploads/publish") { if (!requireHr()) return; const form = await csrfForm(); try { const result = importer.publish({ previewId: form.get("previewId"), userId: session.user_id, uploadId: form.get("uploadId")?.trim() || null, correctionReason: form.get("correctionReason") || "" }); redirect(response, `/uploads?published=${encodeURIComponent(result.versionId)}`, requestId); } catch (error) { logger.warning("import_publish_rejected", "Публикация импорта отклонена", { requestId, code: error.code }); send(response, error.statusCode || 422, "text/html; charset=utf-8", importPreviewPage({ appName: config.appName, session, error: error.message }), requestId); } return; }
+
     const originalMatch = path.match(/^\/uploads\/versions\/([^/]+)\/original$/u);
     if (new Set(["GET", "HEAD"]).has(method) && originalMatch) {
       try {
@@ -314,7 +385,7 @@ export function createApp({ config, logger, auth, businessStorage, startedAt = n
         return;
       }
       const summary = businessStorage.getSummary({ userId: session.user_id, role: session.role });
-      send(response, 200, "text/html; charset=utf-8", storagePage({ appName: config.appName, session, summary }), requestId, method);
+      send(response, 200, "text/html; charset=utf-8", storagePage({ appName: config.appName, session, summary, flash: url.searchParams.get("published") ? `Опубликована версия ${url.searchParams.get("published")}` : "" }), requestId, method);
       return;
     }
 

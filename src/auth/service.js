@@ -105,8 +105,9 @@ export function createAuthService(database, { sessionIdleMinutes = 30, now = () 
     if (!session || session.status !== "ACTIVE") return null;
 
     const currentTime = now();
+    const configuredIdle = Number(database.prepare("SELECT value FROM auth_settings WHERE key = 'session_idle_minutes'").get()?.value || sessionIdleMinutes);
     const idleMs = currentTime - new Date(session.last_seen_at);
-    if (idleMs > sessionIdleMinutes * 60 * 1000) {
+    if (idleMs > configuredIdle * 60 * 1000) {
       database.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
       return null;
     }

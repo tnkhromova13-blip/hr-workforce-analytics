@@ -1,12 +1,12 @@
 {
   "name": "hr-workforce-analytics",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
-  "description": "Локальный сервис HR-аналитики с постоянной авторизацией и бизнес-хранилищем",
+  "description": "Локальный сервис HR-аналитики с инструментами администратора",
   "type": "module",
   "scripts": {
     "start": "node src/server.js",
-    "check": "node --check src/server.js && node --check src/config.js && node --check src/logger.js && node --check src/app.js && node --check src/auth/database.js && node --check src/auth/passwords.js && node --check src/auth/service.js && node --check src/auth/views.js && node --check src/business/database.js && node --check src/business/storage.js",
+    "check": "node --check src/server.js && node --check src/config.js && node --check src/logger.js && node --check src/app.js && node --check src/auth/database.js && node --check src/auth/admin.js && node --check src/auth/passwords.js && node --check src/auth/service.js && node --check src/auth/views.js && node --check src/business/database.js && node --check src/business/storage.js && node --check src/import/xlsx.js && node --check src/import/service.js",
     "test": "node --test"
   },
   "engines": {

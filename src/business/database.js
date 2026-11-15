@@ -91,6 +91,14 @@ const MIGRATION = `
     recorded_at TEXT NOT NULL,
     UNIQUE (plan_id, version)
   );
+  CREATE TABLE IF NOT EXISTS import_mappings (
+    source_type TEXT NOT NULL,
+    source_header TEXT NOT NULL,
+    target_field TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (source_type, source_header)
+  );
 `;
 
 export function openBusinessDatabase(databasePath, { now = () => new Date() } = {}) {
@@ -101,6 +109,7 @@ export function openBusinessDatabase(databasePath, { now = () => new Date() } = 
   try {
     database.exec(MIGRATION);
     database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (1, ?)").run(now().toISOString());
+    database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (2, ?)").run(now().toISOString());
     database.prepare("INSERT OR IGNORE INTO departments (code, name) VALUES ('A', 'Подразделение A'), ('B', 'Подразделение B'), ('COMPANY', 'Компания')").run();
     database.exec("COMMIT");
   } catch (error) {
