@@ -7,3 +7,12 @@ for (const button of document.querySelectorAll("[data-password-toggle]")) {
     button.setAttribute("aria-label", willShow ? "Скрыть пароль" : "Показать пароль");
   });
 }
+
+for (const form of document.querySelectorAll("[data-loading-form]")) {
+  form.addEventListener("submit", () => {
+    form.setAttribute("aria-busy", "true");
+    const status = form.querySelector(".loading-status");
+    if (status) status.hidden = false;
+    for (const button of form.querySelectorAll("button")) button.disabled = true;
+  });
+}

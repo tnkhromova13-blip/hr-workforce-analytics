@@ -32,6 +32,14 @@ export function createWorkforceService(database, { logger, now = () => new Date(
     WHERE m.scope_code = ? AND m.period_type = ? AND m.period_id = ? AND m.metric_code = ?
     ORDER BY v.created_at DESC, v.version_number DESC LIMIT 1
   `);
+  const metricTrend = database.prepare(`
+    SELECT period_id, value, unit, published_at FROM (
+      SELECT m.period_id, m.value, m.unit, v.created_at AS published_at,
+        ROW_NUMBER() OVER (PARTITION BY m.period_id ORDER BY v.created_at DESC, v.version_number DESC) AS position
+      FROM metric_values m JOIN upload_versions v ON v.id = m.version_id
+      WHERE m.scope_code = ? AND m.period_type = ? AND m.metric_code = ?
+    ) WHERE position = 1 ORDER BY period_id
+  `);
 
   function assertScope(requester, scopeCode) {
     if (requester.role === "MANAGER" && scopeCode !== requester.departmentCode) {
@@ -41,42 +49,69 @@ export function createWorkforceService(database, { logger, now = () => new Date(
   }
 
   function getDashboard(requester, { scopeCode, periodType = "MONTH", periodId, compareId = "" }) {
-    assertScope(requester, scopeCode);
-    assertPeriod(periodType, periodId);
-    if (compareId) assertPeriod(periodType, compareId);
-    const metrics = Object.entries(METRIC_LABELS).map(([code, [label, displayUnit]]) => {
-      const current = latestMetric.get(scopeCode, periodType, periodId, code);
-      const comparison = compareId ? latestMetric.get(scopeCode, periodType, compareId, code) : null;
-      return {
-        code, label, displayUnit,
-        value: current?.value ?? null,
-        unit: current?.unit ?? null,
-        publishedAt: current?.published_at ?? null,
-        versionId: current?.version_id ?? null,
-        compareValue: comparison?.value ?? null,
-        delta: current && comparison ? current.value - comparison.value : null
-      };
-    });
-    const vacancies = periodType === "MONTH" ? database.prepare(`
-      SELECT vacancy_id, department_code, snapshot_month, opened_on, planned_close_on, actual_close_on, status
-      FROM vacancy_snapshots WHERE department_code = ? AND snapshot_month = ? ORDER BY vacancy_id
-    `).all(scopeCode, periodId) : [];
-    logger?.info("dashboard_read", "Данные дашборда получены", { userId: requester.userId, role: requester.role, scopeCode, periodType, periodId });
-    return { scopeCode, periodType, periodId, compareId, metrics, vacancies };
+    try {
+      assertScope(requester, scopeCode);
+      assertPeriod(periodType, periodId);
+      if (compareId) assertPeriod(periodType, compareId);
+      const metrics = Object.entries(METRIC_LABELS).map(([code, [label, displayUnit]]) => {
+        const current = latestMetric.get(scopeCode, periodType, periodId, code);
+        const comparison = compareId ? latestMetric.get(scopeCode, periodType, compareId, code) : null;
+        return {
+          code, label, displayUnit,
+          value: current?.value ?? null,
+          unit: current?.unit ?? null,
+          publishedAt: current?.published_at ?? null,
+          versionId: current?.version_id ?? null,
+          compareValue: comparison?.value ?? null,
+          delta: current && comparison ? current.value - comparison.value : null,
+          trend: metricTrend.all(scopeCode, periodType, code).slice(-12)
+        };
+      });
+      const vacancies = periodType === "MONTH" ? database.prepare(`
+        SELECT vacancy_id, department_code, snapshot_month, opened_on, planned_close_on, actual_close_on, status FROM (
+          SELECT s.*, ROW_NUMBER() OVER (PARTITION BY s.vacancy_id, s.snapshot_month ORDER BY v.created_at DESC, v.version_number DESC) AS position
+          FROM vacancy_snapshots s JOIN upload_versions v ON v.id = s.version_id
+          WHERE s.department_code = ? AND s.snapshot_month = ?
+        ) WHERE position = 1 ORDER BY vacancy_id
+      `).all(scopeCode, periodId) : [];
+      const updatedAt = metrics.map((item) => item.publishedAt).filter(Boolean).sort().at(-1) || null;
+      logger?.info("dashboard_read", "Данные дашборда получены", { userId: requester.userId, role: requester.role, scopeCode, periodType, periodId });
+      return { scopeCode, periodType, periodId, compareId, metrics, vacancies, updatedAt };
+    } catch (error) {
+      if (!(error instanceof WorkforceError)) logger?.error("dashboard_read_failed", "Не удалось получить данные дашборда", { userId: requester.userId, errorName: error.name });
+      throw error;
+    }
   }
 
   function listPlans(requester) {
-    const where = requester.role === "MANAGER" ? "WHERE p.department_code = ?" : "";
-    const params = requester.role === "MANAGER" ? [requester.departmentCode] : [];
-    return database.prepare(`SELECT p.*, (SELECT m.value FROM metric_values m JOIN upload_versions v ON v.id = m.version_id
-      WHERE m.scope_code = p.department_code AND m.metric_code = 'headcount' AND m.period_type = 'MONTH' AND m.period_id = p.month
-      ORDER BY v.created_at DESC, v.version_number DESC LIMIT 1) AS actual_headcount
-      FROM plans p ${where} ORDER BY p.month DESC, p.department_code`).all(...params);
+    try {
+      const where = requester.role === "MANAGER" ? "WHERE p.department_code = ?" : "";
+      const params = requester.role === "MANAGER" ? [requester.departmentCode] : [];
+      const metricValue = (code) => `(SELECT m.value FROM metric_values m JOIN upload_versions v ON v.id = m.version_id
+        WHERE m.scope_code = p.department_code AND m.metric_code = '${code}' AND m.period_type = 'MONTH' AND m.period_id = p.month
+        ORDER BY v.created_at DESC, v.version_number DESC LIMIT 1)`;
+      const plans = database.prepare(`SELECT p.*, ${metricValue("headcount")} AS actual_headcount,
+        ${metricValue("vacancies")} AS vacancies, ${metricValue("staffing")} AS staffing,
+        ${metricValue("dismissals")} AS dismissals
+        FROM plans p ${where} ORDER BY p.month DESC, p.department_code`).all(...params);
+      logger?.info("planning_read", "Данные планирования получены", { userId: requester.userId, role: requester.role, count: plans.length });
+      return plans;
+    } catch (error) {
+      logger?.error("planning_read_failed", "Не удалось получить данные планирования", { userId: requester.userId, errorName: error.name });
+      throw error;
+    }
   }
 
   function listDepartments(requester) {
     if (requester.role === "MANAGER") return database.prepare("SELECT code, name FROM departments WHERE code = ? AND active = 1").all(requester.departmentCode);
     return database.prepare("SELECT code, name FROM departments WHERE active = 1 ORDER BY CASE WHEN code = 'COMPANY' THEN 0 ELSE 1 END, name").all();
+  }
+
+  function getLatestPeriod(requester, { scopeCode, periodType = "MONTH" }) {
+    assertScope(requester, scopeCode);
+    if (!new Set(["MONTH", "YEAR"]).has(periodType)) throw new WorkforceError("INVALID_PERIOD", "Тип периода не поддерживается");
+    return database.prepare(`SELECT m.period_id FROM metric_values m JOIN upload_versions v ON v.id = m.version_id
+      WHERE m.scope_code = ? AND m.period_type = ? ORDER BY m.period_id DESC, v.created_at DESC LIMIT 1`).get(scopeCode, periodType)?.period_id || (periodType === "MONTH" ? now().toISOString().slice(0, 7) : now().toISOString().slice(0, 4));
   }
 
   function requireManagerScope(requester, departmentCode) {
@@ -131,5 +166,5 @@ export function createWorkforceService(database, { logger, now = () => new Date(
     return database.prepare("SELECT * FROM plans WHERE id = ?").get(plan.id);
   }
 
-  return { getDashboard, listPlans, listDepartments, savePlan, confirmPlan };
+  return { getDashboard, getLatestPeriod, listPlans, listDepartments, savePlan, confirmPlan };
 }

@@ -24,7 +24,7 @@ async function withServer(run) {
   const businessDatabase = openBusinessDatabase(":memory:", { now: () => new Date("2026-11-14T09:00:00Z") });
   const businessStorage = createBusinessStorage(businessDatabase, { storageRoot: storageDirectory, maxFileBytes: 10 * 1024 * 1024 });
   businessStorage.ensureSyntheticSeed();
-  const auth = createAuthService(database);
+  const auth = createAuthService(database, { now: () => new Date("2026-11-14T09:00:00Z") });
   const logger = createLogger("INFO", silentOutput);
   const admin = createAdminService(database);
   const importer = createImportService({ businessStorage, logger });
@@ -300,6 +300,8 @@ test("three roles complete the dashboard and plan confirmation scenario", async 
     assert.match(dashboardHtml, /Прирост с начала года/u);
     assert.match(dashboardHtml, /\+3 п\. п\./u);
     assert.match(dashboardHtml, /synthetic-closed/u);
+    assert.match(dashboardHtml, /История опубликованных значений/u);
+    assert.match(dashboardHtml, /class="chart-point"/u);
 
     const planning = await fetch(`${baseUrl}/planning`, { headers: { cookie: managerCookie } });
     const planningHtml = await planning.text();
@@ -307,6 +309,8 @@ test("three roles complete the dashboard and plan confirmation scenario", async 
     const planId = planningHtml.match(/action="\/planning\/([^/]+)\/confirm"/u)?.[1];
     const version = planningHtml.match(new RegExp(`action="/planning/${planId}/confirm"[\\s\\S]*?name="expectedVersion" value="(\\d+)"`, "u"))?.[1];
     assert.ok(csrf && planId && version);
+    assert.match(planningHtml, /Укомплектованность/u);
+    assert.match(planningHtml, /Изменить план/u);
     const confirmed = await fetch(`${baseUrl}/planning/${planId}/confirm`, { method: "POST", redirect: "manual", headers: { cookie: managerCookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ csrf, expectedVersion: version }) });
     assert.equal(confirmed.status, 303);
 
@@ -321,5 +325,24 @@ test("three roles complete the dashboard and plan confirmation scenario", async 
     const hrCookie = hrLogin.headers.get("set-cookie").split(";")[0];
     const hrPlanning = await fetch(`${baseUrl}/planning`, { headers: { cookie: hrCookie } });
     assert.match(await hrPlanning.text(), /Подтверждён/u);
+  });
+});
+
+test("manager form keeps invalid input and foreign plan remains protected", async () => {
+  await withServer(async (baseUrl) => {
+    const login = await fetch(`${baseUrl}/login`, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ login: "manager.a.test", password: "Manager2026Pass" }) });
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+    const planning = await fetch(`${baseUrl}/planning`, { headers: { cookie } });
+    const html = await planning.text();
+    const csrf = html.match(/name="csrf" value="([^"]+)"/u)?.[1];
+    const version = html.match(/name="month" value="2026-12"[\s\S]*?name="expectedVersion" value="(\d+)"/u)?.[1] || html.match(/name="expectedVersion" value="(\d+)"[\s\S]*?name="plannedHeadcount"/u)?.[1];
+    const invalid = await fetch(`${baseUrl}/planning/save`, { method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ csrf, departmentCode: "A", month: "2026-12", plannedHeadcount: "", expectedVersion: version || "1" }) });
+    assert.equal(invalid.status, 422);
+    const invalidHtml = await invalid.text();
+    assert.match(invalidHtml, /План не сохранён/u);
+    assert.match(invalidHtml, /Последнее сохранённое значение осталось без изменений/u);
+    const foreign = await fetch(`${baseUrl}/planning/save`, { method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ csrf, departmentCode: "B", month: "2026-12", plannedHeadcount: "44", expectedVersion: "0" }) });
+    assert.equal(foreign.status, 403);
+    assert.match(await foreign.text(), /только руководитель своего подразделения/u);
   });
 });

@@ -278,6 +278,23 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
         vacancies: [{ vacancyId: "SYN-001", departmentCode: "A", snapshotMonth: "2026-09", openedOn: "2026-08-01", plannedCloseOn: "2026-08-31", actualCloseOn: "2026-09-05", status: "synthetic-closed" }]
       });
     }
+    if (!database.prepare("SELECT 1 FROM upload_versions WHERE id = ?").get("seed-manager-history-v1")) {
+      const metrics = [];
+      const definitions = [["headcount", 2, "people"], ["hires", 3, "people"], ["dismissals", 4, "people"], ["turnover", 5, "percent"], ["growth", 6, "people"], ["staffing", 7, "percent"]];
+      const monthlyRows = [["A", "2025-09", 46, 3, 4, 14, -2, 95]];
+      const yearlyRows = [["A", "2025", 46, 38, 40, 48, -2, 95], ["A", "2026", 50, 42, 36, 45, 4, 97]];
+      for (const row of monthlyRows) for (const [metricCode, index, unit] of definitions) metrics.push({ scopeCode: row[0], metricCode, periodType: "MONTH", periodId: row[1], value: row[index], unit });
+      metrics.push({ scopeCode: "A", metricCode: "vacancies", periodType: "MONTH", periodId: "2025-09", value: 6, unit: "count" });
+      metrics.push({ scopeCode: "A", metricCode: "growth", periodType: "MONTH", periodId: "2026-07", value: 0, unit: "people" });
+      metrics.push({ scopeCode: "A", metricCode: "vacancies", periodType: "MONTH", periodId: "2026-07", value: 5, unit: "count" });
+      for (const row of yearlyRows) for (const [metricCode, index, unit] of definitions) metrics.push({ scopeCode: row[0], metricCode, periodType: "YEAR", periodId: row[1], value: row[index], unit });
+      createUploadVersion({
+        uploadId: "seed-manager-history", versionId: "seed-manager-history-v1", fileId: "seed-manager-history-file-v1",
+        sourceType: "movement", originalFilename: "synthetic-manager-history.json",
+        content: Buffer.from(JSON.stringify({ synthetic: true, monthlyRows, yearlyRows, zeroAndMissingPeriod: "2026-07" }, null, 2)),
+        periods: ["2025-09", "2026-07", "2025", "2026"], isSynthetic: true, unverifiedFields, createdBy: "test-hr", metrics
+      });
+    }
     database.prepare(`
       INSERT OR IGNORE INTO plans (id, department_code, month, planned_headcount, state, version, author_id, updated_at)
       VALUES ('seed-plan-a-2026-09', 'A', '2026-09', 50, 'PENDING_CONFIRMATION', 1, 'test-manager-a', ?)

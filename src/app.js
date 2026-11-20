@@ -324,11 +324,14 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
       const departments = workforce.listDepartments(requester);
       const scopeCode = url.searchParams.get("department") || (session.role === "MANAGER" ? session.department_code : "COMPANY");
       try {
-        const dashboard = workforce.getDashboard(requester, { scopeCode, periodType: url.searchParams.get("periodType") || "MONTH", periodId: url.searchParams.get("period") || "2026-08", compareId: url.searchParams.get("compare") || "" });
+        const periodType = url.searchParams.get("periodType") || "MONTH";
+        const periodId = url.searchParams.get("period") || workforce.getLatestPeriod(requester, { scopeCode, periodType });
+        const dashboard = workforce.getDashboard(requester, { scopeCode, periodType, periodId, compareId: url.searchParams.get("compare") || "" });
         send(response, 200, "text/html; charset=utf-8", dashboardPage({ appName: config.appName, session, dashboard, departments, flash: url.searchParams.get("passwordChanged") === "1" ? "Пароль успешно изменён" : "" }), requestId, method);
       } catch (error) {
         logger.warning("dashboard_rejected", "Запрос дашборда отклонён", { requestId, userId: session.user_id, code: error.code });
-        send(response, error.statusCode || 422, "text/html; charset=utf-8", errorPage({ appName: config.appName, statusCode: error.statusCode || 422, title: error.statusCode === 403 ? "Нет доступа" : "Не удалось показать данные", message: error.message, requestId, signedIn: true }), requestId, method);
+        const denied = error.statusCode === 403;
+        send(response, error.statusCode || 422, "text/html; charset=utf-8", errorPage({ appName: config.appName, statusCode: error.statusCode || 422, title: denied ? "Нет доступа" : "Не удалось показать данные", message: error.message, requestId, signedIn: true, actionHref: denied ? "/" : `${url.pathname}${url.search}`, actionLabel: denied ? "Вернуться в доступный раздел" : "Повторить" }), requestId, method);
       }
       return;
     }
@@ -351,7 +354,11 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
     if (method === "POST" && path === "/planning/save") {
       const form = await csrfForm();
       try { workforce.savePlan(requester, { departmentCode: form.get("departmentCode"), month: form.get("month"), plannedHeadcount: form.get("plannedHeadcount"), expectedVersion: form.get("expectedVersion") }); redirect(response, `/planning?message=${encodeURIComponent("План сохранён и ожидает подтверждения")}`, requestId); }
-      catch (error) { logger.warning("plan_action_rejected", "Сохранение плана отклонено", { requestId, userId: session.user_id, code: error.code }); redirect(response, `/planning?error=${encodeURIComponent(error.message)}`, requestId); }
+      catch (error) {
+        logger.warning("plan_action_rejected", "Сохранение плана отклонено", { requestId, userId: session.user_id, code: error.code });
+        const plans = workforce.listPlans(requester);
+        send(response, error.statusCode || 422, "text/html; charset=utf-8", planningPage({ appName: config.appName, session, plans, nextMonth: nextMonth(), error: error.message, draft: Object.fromEntries(form) }), requestId);
+      }
       return;
     }
     const confirmMatch = path.match(/^\/planning\/([^/]+)\/confirm$/u);

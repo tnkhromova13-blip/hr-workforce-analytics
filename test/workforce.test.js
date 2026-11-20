@@ -25,7 +25,26 @@ test("dashboard returns published values, comparison and vacancy snapshots", asy
     assert.equal(result.metrics.find((item) => item.code === "headcount").value, 50);
     assert.equal(result.metrics.find((item) => item.code === "turnover").delta, 3);
     assert.equal(result.metrics.find((item) => item.code === "growth").value, 4);
+    assert.deepEqual(result.metrics.find((item) => item.code === "headcount").trend.map((item) => item.period_id), ["2025-09", "2026-08", "2026-09"]);
     assert.equal(result.vacancies[0].status, "synthetic-closed");
+    assert.ok(result.updatedAt);
+  } finally { context.database.close(); await rm(context.directory, { recursive: true, force: true }); }
+});
+
+test("year values, zero and missing vacancy snapshot remain distinct", async () => {
+  const context = await fixture();
+  const manager = { userId: "test-manager-a", role: "MANAGER", departmentCode: "A" };
+  try {
+    assert.equal(context.workforce.getLatestPeriod(manager, { scopeCode: "A", periodType: "MONTH" }), "2026-09");
+    const year = context.workforce.getDashboard(manager, { scopeCode: "A", periodType: "YEAR", periodId: "2026", compareId: "2025" });
+    assert.equal(year.metrics.find((item) => item.code === "staffing").value, 97);
+    assert.equal(year.metrics.find((item) => item.code === "vacancies").value, null);
+    assert.deepEqual(year.vacancies, []);
+    const partial = context.workforce.getDashboard(manager, { scopeCode: "A", periodType: "MONTH", periodId: "2026-07" });
+    assert.equal(partial.metrics.find((item) => item.code === "growth").value, 0);
+    assert.equal(partial.metrics.find((item) => item.code === "headcount").value, null);
+    assert.equal(partial.metrics.find((item) => item.code === "vacancies").value, 5);
+    assert.deepEqual(partial.vacancies, []);
   } finally { context.database.close(); await rm(context.directory, { recursive: true, force: true }); }
 });
 
@@ -43,6 +62,11 @@ test("manager saves, confirms and reopens a future plan", async () => {
   const manager = { userId: "test-manager-a", role: "MANAGER", departmentCode: "A" };
   try {
     const existing = context.workforce.listPlans(manager).find((item) => item.month === "2026-12");
+    const historical = context.workforce.listPlans(manager).find((item) => item.month === "2026-09");
+    assert.equal(historical.actual_headcount, 50);
+    assert.equal(historical.vacancies, 4);
+    assert.equal(historical.staffing, 97);
+    assert.equal(historical.dismissals, 2);
     const saved = context.workforce.savePlan(manager, { departmentCode: "A", month: "2026-12", plannedHeadcount: "54", expectedVersion: existing.version });
     assert.equal(saved.state, "PENDING_CONFIRMATION");
     const confirmed = context.workforce.confirmPlan(manager, { planId: saved.id, expectedVersion: saved.version });
