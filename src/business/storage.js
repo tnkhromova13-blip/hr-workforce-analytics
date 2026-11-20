@@ -295,12 +295,38 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
         periods: ["2025-09", "2026-07", "2025", "2026"], isSynthetic: true, unverifiedFields, createdBy: "test-hr", metrics
       });
     }
+    if (!database.prepare("SELECT 1 FROM upload_versions WHERE id = ?").get("seed-director-history-v1")) {
+      const metrics = [];
+      const definitions = [["headcount", 2, "people"], ["hires", 3, "people"], ["dismissals", 4, "people"], ["turnover", 5, "percent"], ["growth", 6, "people"], ["staffing", 7, "percent"]];
+      const monthlyRows = [
+        ["B", "2025-09", 28, 2, 3, 7.2, -2, 93, 3],
+        ["COMPANY", "2025-09", 74, 5, 7, 11, -4, 94, 9]
+      ];
+      const yearlyRows = [
+        ["B", "2025", 28, 18, 20, 49, -2, 93], ["B", "2026", 30, 22, 19, 46, 2, 95],
+        ["COMPANY", "2025", 74, 56, 60, 49, -4, 94], ["COMPANY", "2026", 80, 64, 55, 45, 6, 96]
+      ];
+      for (const row of monthlyRows) {
+        for (const [metricCode, index, unit] of definitions) metrics.push({ scopeCode: row[0], metricCode, periodType: "MONTH", periodId: row[1], value: row[index], unit });
+        metrics.push({ scopeCode: row[0], metricCode: "vacancies", periodType: "MONTH", periodId: row[1], value: row[8], unit: "count" });
+      }
+      for (const row of yearlyRows) for (const [metricCode, index, unit] of definitions) metrics.push({ scopeCode: row[0], metricCode, periodType: "YEAR", periodId: row[1], value: row[index], unit });
+      createUploadVersion({
+        uploadId: "seed-director-history", versionId: "seed-director-history-v1", fileId: "seed-director-history-file-v1",
+        sourceType: "movement", originalFilename: "synthetic-director-history.json",
+        content: Buffer.from(JSON.stringify({ synthetic: true, readyCompanySummary: true, monthlyRows, yearlyRows }, null, 2)),
+        periods: ["2025-09", "2025", "2026"], isSynthetic: true, unverifiedFields, createdBy: "test-hr", metrics
+      });
+    }
     database.prepare(`
       INSERT OR IGNORE INTO plans (id, department_code, month, planned_headcount, state, version, author_id, updated_at)
       VALUES ('seed-plan-a-2026-09', 'A', '2026-09', 50, 'PENDING_CONFIRMATION', 1, 'test-manager-a', ?)
     `).run(now().toISOString());
     database.prepare(`INSERT OR IGNORE INTO plans (id, department_code, month, planned_headcount, state, version, author_id, updated_at)
       VALUES ('seed-plan-a-2026-12', 'A', '2026-12', 52, 'PENDING_CONFIRMATION', 1, 'test-manager-a', ?)`)
+      .run(now().toISOString());
+    database.prepare(`INSERT OR IGNORE INTO plans (id, department_code, month, planned_headcount, state, version, author_id, updated_at)
+      VALUES ('seed-plan-b-2026-12', 'B', '2026-12', 32, 'PENDING_CONFIRMATION', 1, 'test-manager-b', ?)`)
       .run(now().toISOString());
   }
 

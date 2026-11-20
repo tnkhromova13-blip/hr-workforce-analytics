@@ -319,7 +319,23 @@ test("three roles complete the dashboard and plan confirmation scenario", async 
     const directorPlanning = await fetch(`${baseUrl}/planning`, { headers: { cookie: directorCookie } });
     const directorHtml = await directorPlanning.text();
     assert.match(directorHtml, /Подтверждён/u);
+    assert.match(directorHtml, /Только просмотр/u);
+    assert.match(directorHtml, /<strong>B<\/strong>/u);
     assert.doesNotMatch(directorHtml, />Подтвердить</u);
+
+    const directorDashboard = await fetch(`${baseUrl}/dashboard?period=2026-09&compare=2025-09`, { headers: { cookie: directorCookie } });
+    const directorDashboardHtml = await directorDashboard.text();
+    assert.match(directorDashboardHtml, /Сводка исполнительного директора/u);
+    assert.match(directorDashboardHtml, /Разрез компании/u);
+    assert.match(directorDashboardHtml, /Подразделение A/u);
+    assert.match(directorDashboardHtml, /Подразделение B/u);
+
+    const missingComparison = await fetch(`${baseUrl}/dashboard?period=2026-09&compare=2024-09`, { headers: { cookie: directorCookie } });
+    assert.match(await missingComparison.text(), /Нет данных/u);
+
+    const deniedEdit = await fetch(`${baseUrl}/planning/save`, { method: "POST", headers: { cookie: directorCookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ csrf: directorHtml.match(/name="csrf" value="([^"]+)"/u)?.[1], departmentCode: "A", month: "2026-12", plannedHeadcount: "60", expectedVersion: "1" }) });
+    assert.equal(deniedEdit.status, 403);
+    assert.match(await deniedEdit.text(), /только руководитель своего подразделения/u);
 
     const hrLogin = await loginAs("hr.test", "HrSafe2026Pass");
     const hrCookie = hrLogin.headers.get("set-cookie").split(";")[0];

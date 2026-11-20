@@ -327,7 +327,8 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
         const periodType = url.searchParams.get("periodType") || "MONTH";
         const periodId = url.searchParams.get("period") || workforce.getLatestPeriod(requester, { scopeCode, periodType });
         const dashboard = workforce.getDashboard(requester, { scopeCode, periodType, periodId, compareId: url.searchParams.get("compare") || "" });
-        send(response, 200, "text/html; charset=utf-8", dashboardPage({ appName: config.appName, session, dashboard, departments, flash: url.searchParams.get("passwordChanged") === "1" ? "Пароль успешно изменён" : "" }), requestId, method);
+        const directorOverview = session.role === "DIRECTOR" ? workforce.getDirectorOverview(requester, { periodType, periodId, compareId: url.searchParams.get("compare") || "" }) : null;
+        send(response, 200, "text/html; charset=utf-8", dashboardPage({ appName: config.appName, session, dashboard, departments, directorOverview, flash: url.searchParams.get("passwordChanged") === "1" ? "Пароль успешно изменён" : "" }), requestId, method);
       } catch (error) {
         logger.warning("dashboard_rejected", "Запрос дашборда отклонён", { requestId, userId: session.user_id, code: error.code });
         const denied = error.statusCode === 403;

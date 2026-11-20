@@ -107,6 +107,25 @@ export function createWorkforceService(database, { logger, now = () => new Date(
     return database.prepare("SELECT code, name FROM departments WHERE active = 1 ORDER BY CASE WHEN code = 'COMPANY' THEN 0 ELSE 1 END, name").all();
   }
 
+  function getDirectorOverview(requester, { periodType = "MONTH", periodId, compareId = "" }) {
+    if (requester.role !== "DIRECTOR") {
+      logger?.warning("director_overview_denied", "Отказ в доступе к сводке ИД", { userId: requester.userId, role: requester.role });
+      throw new WorkforceError("ACCESS_DENIED", "Сводка компании по подразделениям доступна только ИД", 403);
+    }
+    try {
+      const company = getDashboard(requester, { scopeCode: "COMPANY", periodType, periodId, compareId });
+      const departments = database.prepare("SELECT code, name FROM departments WHERE active = 1 AND code <> 'COMPANY' ORDER BY name").all()
+        .map((department) => ({ ...department, dashboard: getDashboard(requester, { scopeCode: department.code, periodType, periodId, compareId }) }));
+      const hasCompanySummary = company.metrics.some((metric) => metric.value !== null);
+      if (!hasCompanySummary) logger?.warning("director_company_summary_missing", "Готовая сводка компании отсутствует", { userId: requester.userId, periodType, periodId });
+      logger?.info("director_summary_read", "Сводка компании и подразделений получена", { userId: requester.userId, periodType, periodId, departmentCount: departments.length, hasCompanySummary });
+      return { company, departments, hasCompanySummary };
+    } catch (error) {
+      if (!(error instanceof WorkforceError)) logger?.error("director_summary_failed", "Не удалось получить сводку ИД", { userId: requester.userId, errorName: error.name });
+      throw error;
+    }
+  }
+
   function getLatestPeriod(requester, { scopeCode, periodType = "MONTH" }) {
     assertScope(requester, scopeCode);
     if (!new Set(["MONTH", "YEAR"]).has(periodType)) throw new WorkforceError("INVALID_PERIOD", "Тип периода не поддерживается");
@@ -166,5 +185,5 @@ export function createWorkforceService(database, { logger, now = () => new Date(
     return database.prepare("SELECT * FROM plans WHERE id = ?").get(plan.id);
   }
 
-  return { getDashboard, getLatestPeriod, listPlans, listDepartments, savePlan, confirmPlan };
+  return { getDashboard, getDirectorOverview, getLatestPeriod, listPlans, listDepartments, savePlan, confirmPlan };
 }

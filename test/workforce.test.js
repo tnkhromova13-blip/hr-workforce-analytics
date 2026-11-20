@@ -57,6 +57,26 @@ test("manager cannot read another department while director can", async () => {
   } finally { context.database.close(); await rm(context.directory, { recursive: true, force: true }); }
 });
 
+test("director receives ready company summary and department breakdown", async () => {
+  const context = await fixture();
+  const director = { userId: "director", role: "DIRECTOR", departmentCode: null };
+  try {
+    const overview = context.workforce.getDirectorOverview(director, { periodType: "MONTH", periodId: "2026-09", compareId: "2025-09" });
+    assert.equal(overview.hasCompanySummary, true);
+    assert.equal(overview.company.metrics.find((item) => item.code === "headcount").value, 80);
+    assert.equal(overview.company.metrics.find((item) => item.code === "growth").delta, 8);
+    assert.deepEqual(overview.departments.map((item) => item.code), ["A", "B"]);
+    assert.equal(overview.departments.find((item) => item.code === "B").dashboard.metrics.find((item) => item.code === "staffing").value, 95);
+    const missingComparison = context.workforce.getDirectorOverview(director, { periodType: "MONTH", periodId: "2026-09", compareId: "2024-09" });
+    assert.equal(missingComparison.company.metrics.find((item) => item.code === "headcount").compareValue, null);
+    assert.equal(missingComparison.company.metrics.find((item) => item.code === "headcount").delta, null);
+    const missing = context.workforce.getDirectorOverview(director, { periodType: "MONTH", periodId: "2026-07" });
+    assert.equal(missing.hasCompanySummary, false);
+    assert.deepEqual([...new Set(context.workforce.listPlans(director).map((item) => item.department_code))], ["A", "B"]);
+    assert.throws(() => context.workforce.getDirectorOverview({ userId: "manager", role: "MANAGER", departmentCode: "A" }, { periodType: "MONTH", periodId: "2026-09" }), (error) => error.code === "ACCESS_DENIED");
+  } finally { context.database.close(); await rm(context.directory, { recursive: true, force: true }); }
+});
+
 test("manager saves, confirms and reopens a future plan", async () => {
   const context = await fixture();
   const manager = { userId: "test-manager-a", role: "MANAGER", departmentCode: "A" };
