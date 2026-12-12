@@ -70,6 +70,163 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
     return candidate;
   }
 
+  function requireHr(requester) {
+    if (requester.role !== "HR") throw new BusinessStorageError("ACCESS_DENIED", "Управление сроками хранения доступно только HR", 403);
+  }
+
+  function publishedRetentionMonths() {
+    return Number(database.prepare("SELECT value FROM business_settings WHERE key = 'published_retention_months'").get()?.value || 36);
+  }
+
+  function retentionCutoff(months) {
+    const cutoff = new Date(now());
+    cutoff.setUTCMonth(cutoff.getUTCMonth() - months);
+    return cutoff;
+  }
+
+  function periodExpired(period, cutoff) {
+    if (/^\d{4}-\d{2}$/u.test(period)) {
+      const [year, month] = period.split("-").map(Number);
+      return new Date(Date.UTC(year, month, 0, 23, 59, 59, 999)) < cutoff;
+    }
+    if (/^\d{4}$/u.test(period)) return new Date(Date.UTC(Number(period), 11, 31, 23, 59, 59, 999)) < cutoff;
+    return false;
+  }
+
+  function retentionOverview() {
+    const months = publishedRetentionMonths();
+    const cutoff = retentionCutoff(months);
+    const latestMonth = database.prepare("SELECT MAX(period_id) AS value FROM metric_values WHERE period_type = 'MONTH'").get().value;
+    const latestYear = database.prepare("SELECT MAX(period_id) AS value FROM metric_values WHERE period_type = 'YEAR'").get().value;
+    const uploadCandidates = database.prepare(`SELECT v.id, v.upload_id, v.version_number, v.created_at, u.source_type, u.periods_json,
+        f.storage_key, f.original_filename, f.size_bytes,
+        (SELECT COUNT(*) FROM metric_values m WHERE m.version_id = v.id) AS metric_count,
+        (SELECT COUNT(*) FROM vacancy_snapshots s WHERE s.version_id = v.id) AS vacancy_count
+      FROM upload_versions v JOIN uploads u ON u.id = v.upload_id JOIN original_files f ON f.version_id = v.id
+      ORDER BY v.created_at, v.id`).all().flatMap((row) => {
+        const periods = JSON.parse(row.periods_json);
+        const protectedLatest = periods.includes(latestMonth) || periods.includes(latestYear);
+        if (!periods.length || protectedLatest || !periods.every((period) => periodExpired(period, cutoff))) return [];
+        return [{
+          kind: "UPLOAD_VERSION", id: row.id, uploadId: row.upload_id, sourceType: row.source_type,
+          originalFilename: row.original_filename, sizeBytes: row.size_bytes, periods,
+          metricCount: row.metric_count, vacancyCount: row.vacancy_count, rowCount: row.metric_count + row.vacancy_count,
+          createdAt: row.created_at
+        }];
+      });
+    const latestTerminationYear = database.prepare("SELECT MAX(reporting_year) AS value FROM termination_reason_imports").get().value;
+    const terminationCandidates = database.prepare(`SELECT id, original_filename, size_bytes, reporting_year, row_count, created_at
+      FROM termination_reason_imports ORDER BY created_at, id`).all().flatMap((row) => {
+        if (row.reporting_year === latestTerminationYear || !periodExpired(row.reporting_year, cutoff)) return [];
+        return [{
+          kind: "TERMINATION_IMPORT", id: row.id, sourceType: "termination_reasons",
+          originalFilename: row.original_filename, sizeBytes: row.size_bytes, periods: [row.reporting_year],
+          metricCount: 0, vacancyCount: 0, rowCount: row.row_count, createdAt: row.created_at
+        }];
+      });
+    return { months, cutoff: cutoff.toISOString(), candidates: [...uploadCandidates, ...terminationCandidates] };
+  }
+
+  function getRetentionOverview(requester) {
+    requireHr(requester);
+    return retentionOverview();
+  }
+
+  function setPublishedRetentionMonths(months, requester) {
+    requireHr(requester);
+    if (!Number.isInteger(months) || months < 12 || months > 120) throw new BusinessStorageError("INVALID_RETENTION", "Укажите срок от 12 до 120 месяцев");
+    const oldValue = publishedRetentionMonths();
+    database.exec("BEGIN IMMEDIATE");
+    try {
+      database.prepare("UPDATE business_settings SET value = ?, updated_by = ?, updated_at = ? WHERE key = 'published_retention_months'")
+        .run(String(months), requester.userId, now().toISOString());
+      businessAudit.appendInTransaction({
+        actorId: requester.userId,
+        action: "RETENTION_SETTING_UPDATED",
+        targetType: "BUSINESS_SETTING",
+        targetId: "published_retention_months",
+        details: { setting: "published_retention_months", oldValue, newValue: months }
+      });
+      database.exec("COMMIT");
+    } catch (error) {
+      database.exec("ROLLBACK");
+      throw error;
+    }
+    return getRetentionOverview(requester);
+  }
+
+  function finishPendingFileDeletion(id) {
+    const pending = database.prepare("SELECT storage_key FROM pending_file_deletions WHERE id = ?").get(id);
+    if (!pending) return true;
+    const pendingPath = storagePath(pending.storage_key);
+    try {
+      rmSync(pendingPath, { force: true });
+      database.prepare("DELETE FROM pending_file_deletions WHERE id = ?").run(id);
+      return true;
+    } catch (error) {
+      logger?.error("retention_file_cleanup_failed", "Не удалось завершить удаление исходного файла", { errorName: error.name, errorCode: error.code });
+      return false;
+    }
+  }
+
+  function cleanupPendingFileDeletions() {
+    const pending = database.prepare("SELECT id FROM pending_file_deletions ORDER BY created_at, id").all();
+    let removedCount = 0;
+    for (const item of pending) if (finishPendingFileDeletion(item.id)) removedCount += 1;
+    return { removedCount, pendingCount: pending.length - removedCount };
+  }
+
+  function deleteRetentionCandidate({ kind, id, confirmation }, requester) {
+    requireHr(requester);
+    if (confirmation !== "DELETE") throw new BusinessStorageError("CONFIRMATION_REQUIRED", "Подтвердите удаление опубликованных данных", 409);
+    const candidate = retentionOverview().candidates.find((item) => item.kind === kind && item.id === id);
+    if (!candidate) throw new BusinessStorageError("NOT_RETENTION_CANDIDATE", "Эти данные нельзя удалить: срок ещё не истёк либо это последний опубликованный период", 409);
+    const fileRecord = kind === "UPLOAD_VERSION"
+      ? database.prepare("SELECT storage_key FROM original_files WHERE version_id = ?").get(id)
+      : database.prepare("SELECT storage_key FROM termination_reason_imports WHERE id = ?").get(id);
+    if (!fileRecord?.storage_key) throw new BusinessStorageError("FILE_MISSING", "Исходный файл для безопасного удаления не найден", 404);
+    const originalPath = storagePath(fileRecord.storage_key);
+    if (!existsSync(originalPath)) throw new BusinessStorageError("FILE_MISSING", "Исходный файл для безопасного удаления не найден", 404);
+    const deletionId = randomUUID();
+    const deletionKey = `pending-delete/${deletionId}${extname(originalPath) || ".bin"}`;
+    const deletionPath = storagePath(deletionKey);
+    mkdirSync(resolve(deletionPath, ".."), { recursive: true });
+    renameSync(originalPath, deletionPath);
+    let transactionStarted = false;
+    try {
+      database.exec("BEGIN IMMEDIATE");
+      transactionStarted = true;
+      if (kind === "UPLOAD_VERSION") {
+        database.prepare("DELETE FROM metric_values WHERE version_id = ?").run(id);
+        database.prepare("DELETE FROM vacancy_snapshots WHERE version_id = ?").run(id);
+        database.prepare("DELETE FROM original_files WHERE version_id = ?").run(id);
+        database.prepare("DELETE FROM upload_versions WHERE id = ?").run(id);
+        database.prepare("DELETE FROM uploads WHERE id = ? AND NOT EXISTS (SELECT 1 FROM upload_versions WHERE upload_id = uploads.id)").run(candidate.uploadId);
+      } else {
+        database.prepare("DELETE FROM termination_reasons WHERE import_id = ?").run(id);
+        database.prepare("DELETE FROM termination_reason_imports WHERE id = ?").run(id);
+      }
+      database.prepare("INSERT INTO pending_file_deletions (id, storage_key, created_at) VALUES (?, ?, ?)").run(deletionId, deletionKey, now().toISOString());
+      businessAudit.appendInTransaction({
+        actorId: requester.userId,
+        action: "PUBLISHED_DATA_DELETED",
+        targetType: kind,
+        targetId: id,
+        details: { sourceType: candidate.sourceType, rowCount: candidate.rowCount, sizeBytes: candidate.sizeBytes }
+      });
+      database.exec("COMMIT");
+      transactionStarted = false;
+    } catch (error) {
+      if (transactionStarted) {
+        try { database.exec("ROLLBACK"); } catch {}
+      }
+      if (existsSync(deletionPath)) renameSync(deletionPath, originalPath);
+      throw error;
+    }
+    const fileRemoved = finishPendingFileDeletion(deletionId);
+    return { ...candidate, fileRemoved };
+  }
+
   function createUploadVersion(input) {
     validateInput(input, maxFileBytes);
     const createdAt = now().toISOString();
@@ -200,7 +357,8 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
       ORDER BY created_at DESC, id
     `).all();
     const audit = businessAudit.list(requester);
-    return { counts, versions, terminationImports, audit };
+    const retention = getRetentionOverview(requester);
+    return { counts, versions, terminationImports, audit, retention };
   }
 
   function verifyIntegrity() {
@@ -509,5 +667,5 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
     return businessAudit.record(event);
   }
 
-  return { createUploadVersion, readOriginal, readTerminationOriginal, getSummary, verifyIntegrity, cleanupBusinessAudit, recordBusinessAudit, ensureSyntheticSeed, storagePath, getImportMapping, saveImportMapping, classifyMetrics, classifyVacancies, classifyTerminationReasons, importTerminationReasons };
+  return { createUploadVersion, readOriginal, readTerminationOriginal, getSummary, verifyIntegrity, cleanupBusinessAudit, recordBusinessAudit, getRetentionOverview, setPublishedRetentionMonths, deleteRetentionCandidate, cleanupPendingFileDeletions, ensureSyntheticSeed, storagePath, getImportMapping, saveImportMapping, classifyMetrics, classifyVacancies, classifyTerminationReasons, importTerminationReasons };
 }

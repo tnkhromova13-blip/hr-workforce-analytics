@@ -82,3 +82,24 @@ test("recovery response is non-disclosing and creates one notification", () => {
     assert.equal(admin.getNotifications().requests.length, 1);
   } finally { database.close(); }
 });
+
+test("archived users are anonymized after 12 months without losing stable history", () => {
+  const clock = { value: new Date("2026-01-10T09:00:00Z") };
+  const database = openAuthDatabase(":memory:", { seedTestUsers: true, now: () => new Date(clock.value) });
+  const admin = createAdminService(database, { now: () => new Date(clock.value) });
+  try {
+    const created = admin.createUser("test-hr", { firstName: "Олег", lastName: "Архивный", email: "archive@example.local", login: "archive.manager", role: "MANAGER", departmentCode: "B" });
+    admin.archiveUser("test-hr", created.user.id, "Синтетический тест");
+    clock.value = new Date("2027-01-11T09:00:00Z");
+    assert.equal(admin.anonymizeExpiredArchivedUsers().anonymizedCount, 1);
+    const anonymized = admin.getUser(created.user.id);
+    assert.equal(anonymized.id, created.user.id);
+    assert.equal(anonymized.first_name, "Архивный");
+    assert.equal(anonymized.last_name, "пользователь");
+    assert.equal(anonymized.email.includes("archive@example.local"), false);
+    assert.equal(anonymized.department_codes.length, 0);
+    assert.ok(anonymized.anonymized_at);
+    assert.throws(() => admin.restoreUser("test-hr", created.user.id), (error) => error.code === "ANONYMIZED");
+    assert.ok(admin.getAudit().some((entry) => entry.action === "USER_ANONYMIZED" && entry.target_id === created.user.id));
+  } finally { database.close(); }
+});

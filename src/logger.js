@@ -1,7 +1,7 @@
 const LEVEL_PRIORITY = { INFO: 10, WARNING: 20, ERROR: 30 };
 
 const SAFE_DETAIL_FIELDS = new Set([
-  "action", "actorId", "ageMs", "attempt", "backupId", "cached", "checkedAuditEntries", "checkedFiles",
+  "action", "actorId", "ageMs", "anonymizedCount", "attempt", "backupId", "cached", "checkedAuditEntries", "checkedFiles",
   "code", "correction", "count", "departmentCode", "departmentCount", "environment", "errorCode", "errorCount",
   "errorName", "eventId", "fileCount", "fileId", "hasCompanySummary", "host", "importId", "jobId", "method",
   "metrics", "migrations", "month", "periodId", "periods", "periodType", "planId", "port", "position", "previewId",

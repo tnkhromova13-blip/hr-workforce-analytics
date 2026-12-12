@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -124,6 +125,38 @@ test("business audit removes entries older than 36 months and keeps a rotation r
     const audit = context.storage.getSummary({ userId: "test-hr", role: "HR" }).audit;
     assert.deepEqual(audit.map((entry) => entry.action), ["AUDIT_ROTATED"]);
     assert.equal(context.storage.verifyIntegrity().checkedAuditEntries, 1);
+  } finally {
+    context.database.close();
+    await rm(context.directory, { recursive: true, force: true });
+  }
+});
+
+test("published retention only lists old data and deletes it after explicit HR confirmation", async () => {
+  const context = await fixture();
+  try {
+    const old = context.storage.createUploadVersion(validVersion({
+      originalFilename: "synthetic-old.json",
+      periods: ["2024-01"],
+      metrics: [{ scopeCode: "A", metricCode: "headcount", periodType: "MONTH", periodId: "2024-01", value: 40, unit: "people" }]
+    }));
+    const current = context.storage.createUploadVersion(validVersion());
+    const oldFile = context.database.prepare("SELECT storage_key FROM original_files WHERE version_id = ?").get(old.versionId);
+    const oldPath = context.storage.storagePath(oldFile.storage_key);
+    assert.equal(existsSync(oldPath), true);
+
+    const afterSetting = context.storage.setPublishedRetentionMonths(12, { userId: "test-hr", role: "HR" });
+    assert.equal(context.database.prepare("SELECT COUNT(*) AS count FROM upload_versions").get().count, 2);
+    assert.deepEqual(afterSetting.candidates.map((item) => item.id), [old.versionId]);
+    assert.equal(afterSetting.candidates.some((item) => item.id === current.versionId), false);
+    assert.throws(() => context.storage.deleteRetentionCandidate({ kind: "UPLOAD_VERSION", id: old.versionId }, { userId: "test-hr", role: "HR" }), (error) => error.code === "CONFIRMATION_REQUIRED");
+
+    const deleted = context.storage.deleteRetentionCandidate({ kind: "UPLOAD_VERSION", id: old.versionId, confirmation: "DELETE" }, { userId: "test-hr", role: "HR" });
+    assert.equal(deleted.fileRemoved, true);
+    assert.equal(existsSync(oldPath), false);
+    assert.equal(context.database.prepare("SELECT COUNT(*) AS count FROM upload_versions").get().count, 1);
+    assert.equal(context.database.prepare("SELECT COUNT(*) AS count FROM metric_values WHERE period_id = '2024-01'").get().count, 0);
+    assert.throws(() => context.storage.deleteRetentionCandidate({ kind: "UPLOAD_VERSION", id: current.versionId, confirmation: "DELETE" }, { userId: "test-hr", role: "HR" }), (error) => error.code === "NOT_RETENTION_CANDIDATE");
+    assert.ok(context.storage.getSummary({ userId: "test-hr", role: "HR" }).audit.some((entry) => entry.action === "PUBLISHED_DATA_DELETED"));
   } finally {
     context.database.close();
     await rm(context.directory, { recursive: true, force: true });

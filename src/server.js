@@ -40,6 +40,7 @@ export async function start({ envPath = ".env", processEnv = process.env, output
   let database;
   let businessDatabase;
   let importer;
+  let userRetentionTimer;
 
   try {
     const config = loadConfig({ envPath, processEnv });
@@ -49,7 +50,17 @@ export async function start({ envPath = ".env", processEnv = process.env, output
     database = openAuthDatabase(config.databasePath, { seedTestUsers: config.seedTestUsers });
     const auth = createAuthService(database, { sessionIdleMinutes: config.sessionIdleMinutes });
     const admin = createAdminService(database);
-    logger.info("auth_database_ready", "База авторизации готова", { migrations: 2, seedEnabled: config.seedTestUsers });
+    const userRetention = admin.anonymizeExpiredArchivedUsers();
+    userRetentionTimer = setInterval(() => {
+      try {
+        const result = admin.anonymizeExpiredArchivedUsers();
+        if (result.anonymizedCount) logger.info("archived_users_anonymized", "Архивные пользователи обезличены", { anonymizedCount: result.anonymizedCount });
+      } catch (error) {
+        logger.error("archived_user_cleanup_failed", "Не удалось обезличить архивных пользователей", { errorName: error.name, errorCode: error.code });
+      }
+    }, 24 * 60 * 60 * 1000);
+    userRetentionTimer.unref?.();
+    logger.info("auth_database_ready", "База авторизации готова", { migrations: 4, seedEnabled: config.seedTestUsers, anonymizedCount: userRetention.anonymizedCount });
     businessDatabase = openBusinessDatabase(config.businessDatabasePath);
     const businessStorage = createBusinessStorage(businessDatabase, {
       storageRoot: config.fileStoragePath,
@@ -60,10 +71,11 @@ export async function start({ envPath = ".env", processEnv = process.env, output
     const workforce = createWorkforceService(businessDatabase, { logger });
     const branding = createBrandingService({ logoPath: config.brandingLogoPath, logger });
     if (config.seedBusinessData) businessStorage.ensureSyntheticSeed();
+    const pendingCleanup = businessStorage.cleanupPendingFileDeletions();
     businessStorage.verifyIntegrity();
     const auditRotation = businessStorage.cleanupBusinessAudit();
     const integrity = businessStorage.verifyIntegrity();
-    logger.info("business_storage_ready", "Бизнес-хранилище готово", { migrations: 8, seedEnabled: config.seedBusinessData, checkedFiles: integrity.checkedFiles, checkedAuditEntries: integrity.checkedAuditEntries, removedCount: auditRotation.removedCount });
+    logger.info("business_storage_ready", "Бизнес-хранилище готово", { migrations: 9, seedEnabled: config.seedBusinessData, checkedFiles: integrity.checkedFiles, checkedAuditEntries: integrity.checkedAuditEntries, removedCount: auditRotation.removedCount + pendingCleanup.removedCount });
 
     const server = createApp({ config, logger, auth, admin, businessStorage, importer, workforce, branding });
     await new Promise((resolve, reject) => {
@@ -76,8 +88,9 @@ export async function start({ envPath = ".env", processEnv = process.env, output
       environment: config.appEnv,
       url: `http://${config.host}:${config.port}`
     });
-    return { server, config, logger, database, businessDatabase, importer };
+    return { server, config, logger, database, businessDatabase, importer, userRetentionTimer };
   } catch (error) {
+    if (userRetentionTimer) clearInterval(userRetentionTimer);
     importer?.close();
     if (businessDatabase) businessDatabase.close();
     if (database) database.close();
@@ -97,6 +110,7 @@ function installShutdownHandlers(runtime) {
         runtime.logger.error("shutdown_failed", "Не удалось корректно остановить приложение", { errorName: error.name });
         process.exitCode = 1;
       } else {
+        if (runtime.userRetentionTimer) clearInterval(runtime.userRetentionTimer);
         runtime.importer?.close();
         runtime.businessDatabase.close();
         runtime.database.close();

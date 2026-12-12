@@ -480,6 +480,29 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
     }
     if (method === "POST" && path === "/uploads/mapping") { if (!requireHr()) return; const form = await csrfForm(); const mapping = {}; for (let index = 0; index < Number(form.get("headerCount") || 0); index += 1) mapping[form.get(`header_${index}`)] = form.get(`map_${index}`); try { const preview = importer.previewDraft({ draftId: form.get("draftId"), userId: session.user_id, mapping }); send(response, 200, "text/html; charset=utf-8", importPreviewPage({ appName: config.appName, session, preview }), requestId); } catch (error) { logger.warning("import_mapping_rejected", "Сопоставление или данные отклонены", { requestId, code: error.code }); send(response, error.statusCode || 422, "text/html; charset=utf-8", importPreviewPage({ appName: config.appName, session, error: error.message, rowErrors: error.details?.rowErrors || [] }), requestId); } return; }
     if (method === "POST" && path === "/uploads/publish") { if (!requireHr()) return; const form = await csrfForm(); try { const result = importer.publish({ previewId: form.get("previewId"), userId: session.user_id, uploadId: form.get("uploadId")?.trim() || null, correctionReason: form.get("correctionReason") || "" }); redirect(response, `/uploads?published=${encodeURIComponent(result.versionId || result.importId || "published")}`, requestId); } catch (error) { logger.warning("import_publish_rejected", "Публикация импорта отклонена", { requestId, code: error.code }); send(response, error.statusCode || 422, "text/html; charset=utf-8", importPreviewPage({ appName: config.appName, session, error: error.message }), requestId); } return; }
+    if (method === "POST" && path === "/uploads/retention/settings") {
+      if (!requireHr()) return;
+      const form = await csrfForm();
+      try {
+        businessStorage.setPublishedRetentionMonths(Number(form.get("months")), { userId: session.user_id, role: session.role });
+        redirect(response, `/uploads?message=${encodeURIComponent("Срок сохранён. Данные не удалялись; список кандидатов обновлён.")}`, requestId);
+      } catch (error) {
+        redirect(response, `/uploads?error=${encodeURIComponent(error.message)}`, requestId);
+      }
+      return;
+    }
+    if (method === "POST" && path === "/uploads/retention/delete") {
+      if (!requireHr()) return;
+      const form = await csrfForm();
+      try {
+        const result = businessStorage.deleteRetentionCandidate({ kind: form.get("kind"), id: form.get("id"), confirmation: form.get("confirmation") }, { userId: session.user_id, role: session.role });
+        const message = result.fileRemoved ? "Выбранные опубликованные данные и исходный файл удалены." : "Данные удалены из сервиса, очистка файла будет повторена автоматически.";
+        redirect(response, `/uploads?message=${encodeURIComponent(message)}`, requestId);
+      } catch (error) {
+        redirect(response, `/uploads?error=${encodeURIComponent(error.message)}`, requestId);
+      }
+      return;
+    }
 
     const originalMatch = path.match(/^\/uploads\/versions\/([^/]+)\/original$/u);
     if (new Set(["GET", "HEAD"]).has(method) && originalMatch) {
@@ -530,7 +553,7 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
         return;
       }
       const summary = businessStorage.getSummary({ userId: session.user_id, role: session.role });
-      send(response, 200, "text/html; charset=utf-8", storagePage({ appName: config.appName, session, summary, flash: url.searchParams.get("published") ? `Опубликована версия ${url.searchParams.get("published")}` : "" }), requestId, method);
+      send(response, 200, "text/html; charset=utf-8", storagePage({ appName: config.appName, session, summary, flash: url.searchParams.get("message") || (url.searchParams.get("published") ? `Опубликована версия ${url.searchParams.get("published")}` : ""), error: url.searchParams.get("error") || "" }), requestId, method);
       return;
     }
 

@@ -72,6 +72,8 @@ const MIGRATION = `
     temporary_password_expires_at TEXT,
     must_change_password INTEGER NOT NULL DEFAULT 0 CHECK (must_change_password IN (0, 1)),
     last_login_at TEXT,
+    archived_at TEXT,
+    anonymized_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     CHECK ((role = 'MANAGER' AND department_code IS NOT NULL) OR role != 'MANAGER')
@@ -134,6 +136,11 @@ export function openAuthDatabase(databasePath, { seedTestUsers = false, now = ()
     database.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?)").run(now().toISOString());
     database.prepare("INSERT OR IGNORE INTO user_departments (user_id, department_code) SELECT id, COALESCE(department_code, 'COMPANY') FROM users").run();
     database.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?)").run(now().toISOString());
+    const userColumns = database.prepare("PRAGMA table_info(users)").all();
+    if (!userColumns.some((column) => column.name === "archived_at")) database.exec("ALTER TABLE users ADD COLUMN archived_at TEXT");
+    if (!userColumns.some((column) => column.name === "anonymized_at")) database.exec("ALTER TABLE users ADD COLUMN anonymized_at TEXT");
+    database.prepare("UPDATE users SET archived_at = updated_at WHERE status = 'ARCHIVED' AND archived_at IS NULL").run();
+    database.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?)").run(now().toISOString());
     database.prepare("INSERT OR IGNORE INTO auth_settings (key, value, updated_at) VALUES ('session_idle_minutes', '30', ?)").run(now().toISOString());
     database.exec("COMMIT");
   } catch (error) {

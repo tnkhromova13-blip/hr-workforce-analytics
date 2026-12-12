@@ -61,7 +61,7 @@ export function createAdminService(database, { now = () => new Date() } = {}) {
   }
 
   function withDepartments(user) {
-    return user ? { ...user, department_codes: departmentCodesForUser(user.id, user.department_code) } : null;
+    return user ? { ...user, department_codes: user.anonymized_at ? [] : departmentCodesForUser(user.id, user.department_code) } : null;
   }
 
   function replaceDepartments(userId, departmentCodes) {
@@ -93,11 +93,11 @@ export function createAdminService(database, { now = () => new Date() } = {}) {
     if (role) { clauses.push("u.role = ?"); params.push(role); }
     if (department) { clauses.push("EXISTS (SELECT 1 FROM user_departments ud WHERE ud.user_id = u.id AND ud.department_code = ?)"); params.push(department); }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-    return database.prepare(`SELECT u.id, u.login, u.first_name, u.last_name, u.email, u.role, u.department_code, u.status, u.last_login_at, u.must_change_password, u.temporary_password_expires_at FROM users u ${where} ORDER BY u.status, u.last_name, u.first_name`).all(...params).map(withDepartments);
+    return database.prepare(`SELECT u.id, u.login, u.first_name, u.last_name, u.email, u.role, u.department_code, u.status, u.last_login_at, u.must_change_password, u.temporary_password_expires_at, u.archived_at, u.anonymized_at FROM users u ${where} ORDER BY u.status, u.last_name, u.first_name`).all(...params).map(withDepartments);
   }
 
   function getUser(id) {
-    return withDepartments(database.prepare("SELECT id, login, first_name, last_name, email, role, department_code, status, last_login_at, must_change_password, temporary_password_expires_at FROM users WHERE id = ?").get(id) || null);
+    return withDepartments(database.prepare("SELECT id, login, first_name, last_name, email, role, department_code, status, last_login_at, must_change_password, temporary_password_expires_at, archived_at, anonymized_at FROM users WHERE id = ?").get(id) || null);
   }
 
   function createUser(actorId, input) {
@@ -122,6 +122,7 @@ export function createAdminService(database, { now = () => new Date() } = {}) {
   function updateUser(actorId, id, input) {
     const current = getUser(id);
     if (!current) throw new AdminError("NOT_FOUND", "Пользователь не найден", null, 404);
+    if (current.anonymized_at) throw new AdminError("ANONYMIZED", "Обезличенную архивную запись нельзя восстановить или заполнить заново", null, 409);
     const departmentCodes = validateUser(input, id);
     if (current.role === "HR" && input.role !== "HR") ensureAnotherActiveHr(id);
     const currentCodes = current.department_codes || [];
@@ -150,7 +151,8 @@ export function createAdminService(database, { now = () => new Date() } = {}) {
     if (user.role === "HR") ensureAnotherActiveHr(id);
     database.exec("BEGIN IMMEDIATE");
     try {
-      database.prepare("UPDATE users SET status = 'ARCHIVED', password_hash = NULL, password_salt = NULL, temporary_password_expires_at = NULL, must_change_password = 0, updated_at = ? WHERE id = ?").run(now().toISOString(), id);
+      const archivedAt = now().toISOString();
+      database.prepare("UPDATE users SET status = 'ARCHIVED', password_hash = NULL, password_salt = NULL, temporary_password_expires_at = NULL, must_change_password = 0, archived_at = ?, anonymized_at = NULL, updated_at = ? WHERE id = ?").run(archivedAt, archivedAt, id);
       database.prepare("DELETE FROM sessions WHERE user_id = ?").run(id);
       database.prepare("UPDATE recovery_requests SET status = 'CLOSED', resolved_at = ? WHERE user_id = ? AND status = 'OPEN'").run(now().toISOString(), id);
       audit(actorId, "USER_ARCHIVED", id, { reason });
@@ -162,10 +164,11 @@ export function createAdminService(database, { now = () => new Date() } = {}) {
   function restoreUser(actorId, id) {
     const user = getUser(id);
     if (!user) throw new AdminError("NOT_FOUND", "Пользователь не найден", null, 404);
+    if (user.anonymized_at) throw new AdminError("ANONYMIZED", "Срок хранения персональных полей истёк: запись обезличена и восстановлению не подлежит", null, 409);
     const emailConflict = database.prepare("SELECT id FROM users WHERE lower(trim(email)) = lower(trim(?)) AND status = 'ACTIVE' AND id != ?").get(user.email, id);
     if (emailConflict) throw new AdminError("EMAIL_CONFLICT", "Почта уже используется активной записью", "email", 409);
     if (!user.department_codes.length) throw new AdminError("DEPARTMENT_REQUIRED", "Сначала назначьте подразделение", "departmentCodes", 409);
-    database.prepare("UPDATE users SET status = 'ACTIVE', updated_at = ? WHERE id = ?").run(now().toISOString(), id);
+    database.prepare("UPDATE users SET status = 'ACTIVE', archived_at = NULL, updated_at = ? WHERE id = ?").run(now().toISOString(), id);
     const password = issuePassword(id);
     audit(actorId, "USER_RESTORED", id);
     return { user: getUser(id), temporaryPassword: password };
@@ -206,5 +209,32 @@ export function createAdminService(database, { now = () => new Date() } = {}) {
     return Number(database.prepare("SELECT value FROM auth_settings WHERE key = 'session_idle_minutes'").get()?.value || 30);
   }
 
-  return { listUsers, getUser, createUser, updateUser, archiveUser, restoreUser, resetPassword, requestRecovery, getNotifications, getAudit, updateIdleMinutes, getIdleMinutes };
+  function anonymizeExpiredArchivedUsers(actorId = "system") {
+    const cutoff = new Date(now());
+    cutoff.setUTCFullYear(cutoff.getUTCFullYear() - 1);
+    const users = database.prepare(`SELECT id, role FROM users
+      WHERE status = 'ARCHIVED' AND anonymized_at IS NULL AND archived_at IS NOT NULL AND archived_at <= ?
+      ORDER BY archived_at, id`).all(cutoff.toISOString());
+    if (!users.length) return { anonymizedCount: 0 };
+    const timestamp = now().toISOString();
+    database.exec("BEGIN IMMEDIATE");
+    try {
+      for (const user of users) {
+        const anonymousLogin = `archived-${user.id}`;
+        database.prepare(`UPDATE users SET login = ?, login_normalized = ?, first_name = 'Архивный', last_name = 'пользователь',
+          email = ?, department_code = ?, password_hash = NULL, password_salt = NULL, temporary_password_expires_at = NULL,
+          must_change_password = 0, anonymized_at = ?, updated_at = ? WHERE id = ?`)
+          .run(anonymousLogin, anonymousLogin.toLowerCase(), `${anonymousLogin}@invalid.local`, user.role === "MANAGER" ? "ANONYMIZED" : null, timestamp, timestamp, user.id);
+        database.prepare("DELETE FROM user_departments WHERE user_id = ?").run(user.id);
+        audit(actorId, "USER_ANONYMIZED", user.id, { retentionMonths: 12 });
+      }
+      database.exec("COMMIT");
+    } catch (error) {
+      database.exec("ROLLBACK");
+      throw error;
+    }
+    return { anonymizedCount: users.length };
+  }
+
+  return { listUsers, getUser, createUser, updateUser, archiveUser, restoreUser, resetPassword, requestRecovery, getNotifications, getAudit, updateIdleMinutes, getIdleMinutes, anonymizeExpiredArchivedUsers };
 }

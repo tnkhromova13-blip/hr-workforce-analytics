@@ -145,6 +145,18 @@ const MIGRATION = `
     entry_hash TEXT NOT NULL UNIQUE
   );
   CREATE INDEX IF NOT EXISTS business_audit_created_idx ON business_audit(created_at, sequence);
+  CREATE TABLE IF NOT EXISTS business_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_by TEXT,
+    updated_at TEXT NOT NULL
+  );
+  INSERT OR IGNORE INTO business_settings (key, value, updated_at) VALUES ('published_retention_months', '36', '1970-01-01T00:00:00.000Z');
+  CREATE TABLE IF NOT EXISTS pending_file_deletions (
+    id TEXT PRIMARY KEY,
+    storage_key TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+  );
 `;
 
 export function openBusinessDatabase(databasePath, { now = () => new Date() } = {}) {
@@ -180,6 +192,7 @@ export function openBusinessDatabase(databasePath, { now = () => new Date() } = 
     database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (6, ?)").run(now().toISOString());
     database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (7, ?)").run(now().toISOString());
     database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (8, ?)").run(now().toISOString());
+    database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (9, ?)").run(now().toISOString());
     database.prepare("INSERT OR IGNORE INTO departments (code, name) VALUES ('A', 'Подразделение A'), ('B', 'Подразделение B'), ('COMPANY', 'Компания')").run();
     database.exec("COMMIT");
   } catch (error) {
