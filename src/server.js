@@ -60,8 +60,10 @@ export async function start({ envPath = ".env", processEnv = process.env, output
     const workforce = createWorkforceService(businessDatabase, { logger });
     const branding = createBrandingService({ logoPath: config.brandingLogoPath, logger });
     if (config.seedBusinessData) businessStorage.ensureSyntheticSeed();
+    businessStorage.verifyIntegrity();
+    const auditRotation = businessStorage.cleanupBusinessAudit();
     const integrity = businessStorage.verifyIntegrity();
-    logger.info("business_storage_ready", "Бизнес-хранилище готово", { migrations: 2, seedEnabled: config.seedBusinessData, checkedFiles: integrity.checkedFiles });
+    logger.info("business_storage_ready", "Бизнес-хранилище готово", { migrations: 8, seedEnabled: config.seedBusinessData, checkedFiles: integrity.checkedFiles, checkedAuditEntries: integrity.checkedAuditEntries, removedCount: auditRotation.removedCount });
 
     const server = createApp({ config, logger, auth, admin, businessStorage, importer, workforce, branding });
     await new Promise((resolve, reject) => {

@@ -8,12 +8,12 @@ import { BusinessStorageError, createBusinessStorage } from "../src/business/sto
 
 const silentLogger = { info() {}, warning() {}, error() {} };
 
-async function fixture() {
+async function fixture(clock = { value: new Date("2026-11-14T09:00:00Z") }) {
   const directory = await mkdtemp(join(tmpdir(), "hr-business-"));
   const databasePath = join(directory, "business.sqlite");
   const storageRoot = join(directory, "originals");
-  const database = openBusinessDatabase(databasePath, { now: () => new Date("2026-11-14T09:00:00Z") });
-  const storage = createBusinessStorage(database, { storageRoot, maxFileBytes: 1024 * 1024, logger: silentLogger, now: () => new Date("2026-11-14T09:00:00Z") });
+  const database = openBusinessDatabase(databasePath, { now: () => new Date(clock.value) });
+  const storage = createBusinessStorage(database, { storageRoot, maxFileBytes: 1024 * 1024, logger: silentLogger, now: () => new Date(clock.value) });
   return { directory, databasePath, storageRoot, database, storage };
 }
 
@@ -90,6 +90,40 @@ test("database failure leaves neither metadata nor original file", async () => {
     assert.equal(summary.counts.upload_versions, 0);
     const entries = await readdir(context.storageRoot, { recursive: true });
     assert.equal(entries.some((entry) => entry.endsWith(".json")), false);
+  } finally {
+    context.database.close();
+    await rm(context.directory, { recursive: true, force: true });
+  }
+});
+
+test("business audit records publications and downloads and detects changes", async () => {
+  const context = await fixture();
+  try {
+    const created = context.storage.createUploadVersion(validVersion());
+    context.storage.readOriginal(created.versionId, { userId: "test-hr", role: "HR" });
+    const summary = context.storage.getSummary({ userId: "test-hr", role: "HR" });
+    assert.deepEqual(summary.audit.map((entry) => entry.action), ["ORIGINAL_DOWNLOADED", "DATA_PUBLISHED"]);
+    assert.equal(context.storage.verifyIntegrity().checkedAuditEntries, 2);
+    assert.throws(() => context.storage.getSummary({ userId: "test-director", role: "DIRECTOR" }), (error) => error.code === "ACCESS_DENIED");
+    context.database.prepare("UPDATE business_audit SET details_json = '{\"changed\":true}' WHERE action = 'DATA_PUBLISHED'").run();
+    assert.throws(() => context.storage.verifyIntegrity(), (error) => error.code === "AUDIT_INTEGRITY_FAILED");
+  } finally {
+    context.database.close();
+    await rm(context.directory, { recursive: true, force: true });
+  }
+});
+
+test("business audit removes entries older than 36 months and keeps a rotation record", async () => {
+  const clock = { value: new Date("2026-11-14T09:00:00Z") };
+  const context = await fixture(clock);
+  try {
+    context.storage.createUploadVersion(validVersion());
+    clock.value = new Date("2030-01-01T09:00:00Z");
+    const cleanup = context.storage.cleanupBusinessAudit();
+    assert.equal(cleanup.removedCount, 1);
+    const audit = context.storage.getSummary({ userId: "test-hr", role: "HR" }).audit;
+    assert.deepEqual(audit.map((entry) => entry.action), ["AUDIT_ROTATED"]);
+    assert.equal(context.storage.verifyIntegrity().checkedAuditEntries, 1);
   } finally {
     context.database.close();
     await rm(context.directory, { recursive: true, force: true });

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
+import { createBusinessAudit } from "./audit.js";
 
 const SOURCE_TYPES = new Set(["movement", "vacancy_count", "staffing", "vacancy_registry", "workforce_plan"]);
 const MONTH_ONLY_SOURCES = new Set(["vacancy_count", "vacancy_registry", "workforce_plan"]);
@@ -58,6 +59,7 @@ function validateInput(input, maxFileBytes) {
 export function createBusinessStorage(database, { storageRoot, maxFileBytes, logger, now = () => new Date() }) {
   const root = resolve(storageRoot);
   mkdirSync(root, { recursive: true });
+  const businessAudit = createBusinessAudit(database, { now });
 
   function storagePath(storageKey) {
     const candidate = resolve(root, storageKey);
@@ -129,6 +131,13 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
       for (const vacancy of input.vacancies || []) {
         insertVacancy.run(randomUUID(), versionId, vacancy.vacancyId, vacancy.title || null, vacancy.departmentCode, vacancy.snapshotMonth, vacancy.openedOn, vacancy.plannedCloseOn, vacancy.actualCloseOn || null, vacancy.status, createdAt);
       }
+      businessAudit.appendInTransaction({
+        actorId: input.createdBy,
+        action: "DATA_PUBLISHED",
+        targetType: "UPLOAD_VERSION",
+        targetId: versionId,
+        details: { sourceType: input.sourceType, uploadId, sizeBytes: input.content.length, correction: Boolean(existingUpload) }
+      });
       renameSync(temporaryPath, finalPath);
       finalCreated = true;
       database.exec("COMMIT");
@@ -169,6 +178,7 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
       logger?.error("original_file_integrity_failed", "Контрольная сумма исходного файла не совпала", { versionId, fileId: record.id });
       throw new BusinessStorageError("INTEGRITY_FAILED", "Не удалось подтвердить целостность исходного файла", 500);
     }
+    businessAudit.record({ actorId: requester.userId, action: "ORIGINAL_DOWNLOADED", targetType: "UPLOAD_VERSION", targetId: versionId, details: { sourceType: record.source_type, sizeBytes: content.length } });
     logger?.info("original_file_read", "Исходный файл выдан", { versionId, fileId: record.id, userId: requester.userId });
     return { ...record, content, unverifiedFields: JSON.parse(record.unverified_fields_json) };
   }
@@ -189,7 +199,8 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
       FROM termination_reason_imports
       ORDER BY created_at DESC, id
     `).all();
-    return { counts, versions, terminationImports };
+    const audit = businessAudit.list(requester);
+    return { counts, versions, terminationImports, audit };
   }
 
   function verifyIntegrity() {
@@ -207,7 +218,8 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
         throw new BusinessStorageError("INTEGRITY_FAILED", "Проверка целостности файлов не пройдена", 500);
       }
     }
-    return { checkedFiles: files.length + terminationFiles.length };
+    const auditIntegrity = businessAudit.verify();
+    return { checkedFiles: files.length + terminationFiles.length, checkedAuditEntries: auditIntegrity.checkedEntries };
   }
 
   function readTerminationOriginal(importId, requester) {
@@ -228,6 +240,7 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
       logger?.error("termination_original_integrity_failed", "Контрольная сумма файла причин увольнений не совпала", { importId });
       throw new BusinessStorageError("INTEGRITY_FAILED", "Не удалось подтвердить целостность исходного файла", 500);
     }
+    businessAudit.record({ actorId: requester.userId, action: "TERMINATION_ORIGINAL_DOWNLOADED", targetType: "TERMINATION_IMPORT", targetId: importId, details: { reportingYear: record.reporting_year, sizeBytes: content.length } });
     logger?.info("termination_original_read", "Исходный файл причин увольнений выдан", { importId, userId: requester.userId });
     return { ...record, content };
   }
@@ -347,6 +360,13 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
         (id, checksum_sha256, storage_key, original_filename, size_bytes, reporting_year, row_count, created_by, created_at, replaces_import_id, correction_reason)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(importId, checksum, storageKey, originalFilename, content.length, String(year), records.length, createdBy, createdAt, current?.id || null, current ? String(correctionReason).trim() : null);
       for (const record of records) insert.run(randomUUID(), importId, record.sourceRow, record.periodId, record.departmentCode, record.tenureGroup, record.reason, createdAt);
+      businessAudit.appendInTransaction({
+        actorId: createdBy,
+        action: "TERMINATION_DATA_PUBLISHED",
+        targetType: "TERMINATION_IMPORT",
+        targetId: importId,
+        details: { reportingYear: String(year), rowCount: records.length, sizeBytes: content.length, correction: Boolean(current) }
+      });
       renameSync(temporaryPath, finalPath);
       finalCreated = true;
       database.exec("COMMIT");
@@ -481,5 +501,13 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
       .run(now().toISOString());
   }
 
-  return { createUploadVersion, readOriginal, readTerminationOriginal, getSummary, verifyIntegrity, ensureSyntheticSeed, storagePath, getImportMapping, saveImportMapping, classifyMetrics, classifyVacancies, classifyTerminationReasons, importTerminationReasons };
+  function cleanupBusinessAudit() {
+    return businessAudit.cleanupExpired();
+  }
+
+  function recordBusinessAudit(event) {
+    return businessAudit.record(event);
+  }
+
+  return { createUploadVersion, readOriginal, readTerminationOriginal, getSummary, verifyIntegrity, cleanupBusinessAudit, recordBusinessAudit, ensureSyntheticSeed, storagePath, getImportMapping, saveImportMapping, classifyMetrics, classifyVacancies, classifyTerminationReasons, importTerminationReasons };
 }

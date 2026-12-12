@@ -137,6 +137,21 @@ export function storagePage({ appName, session, summary, flash = "" }) {
     <td>${escapeHtml(item.original_filename)}<span>${item.size_bytes ? `${item.size_bytes} байт` : "Размер не сохранён"}</span></td>
     <td>${item.original_available ? `<a class="button secondary" href="/uploads/termination/${encodeURIComponent(item.id)}/original">Скачать оригинал</a>` : `<span class="muted">Оригинал старой загрузки недоступен</span>`}</td>
   </tr>`).join("");
+  const auditLabels = {
+    DATA_PUBLISHED: "Опубликованы показатели",
+    TERMINATION_DATA_PUBLISHED: "Опубликованы причины увольнений",
+    ORIGINAL_DOWNLOADED: "Скачан исходный Excel",
+    TERMINATION_ORIGINAL_DOWNLOADED: "Скачан Excel причин увольнений",
+    RETENTION_SETTING_UPDATED: "Изменён срок хранения",
+    PUBLISHED_DATA_DELETED: "Удалены опубликованные данные",
+    USER_ANONYMIZED: "Архивный пользователь обезличен",
+    AUDIT_ROTATED: "Очищен старый аудит"
+  };
+  const auditRows = summary.audit.map((item) => `<tr>
+    <td>${escapeHtml(auditLabels[item.action] || item.action)}<span>${escapeHtml(item.created_at)}</span></td>
+    <td><code>${escapeHtml(item.actor_id)}</code></td>
+    <td>${escapeHtml(item.target_type || "—")}<span>${escapeHtml(item.target_id || "—")}</span></td>
+  </tr>`).join("");
   const unverified = [...new Set(summary.versions.flatMap((version) => version.unverifiedFields))];
   const body = `<div class="app-shell">
     ${sidebarToggle()}
@@ -149,6 +164,7 @@ export function storagePage({ appName, session, summary, flash = "" }) {
       <div class="summary-grid"><article><span>Версии</span><strong>${summary.counts.upload_versions}</strong></article><article><span>Показатели</span><strong>${summary.counts.metric_values}</strong></article><article><span>Вакансии</span><strong>${summary.counts.vacancy_snapshots}</strong></article><article><span>Планы</span><strong>${summary.counts.plans}</strong></article></div>
       <section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Сохранённые версии</span><h2>Оригиналы и идентификаторы</h2></div><span class="status-pill">Целостность проверена</span></div><div class="table-scroll"><table><thead><tr><th>Источник</th><th>Период</th><th>Идентификатор версии</th><th>Файл</th><th></th></tr></thead><tbody>${versionRows}</tbody></table></div></section>
       <section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Причины увольнений</span><h2>Исходные файлы</h2></div></div><div class="table-scroll"><table><thead><tr><th>Источник</th><th>Идентификатор</th><th>Файл</th><th></th></tr></thead><tbody>${terminationRows || `<tr><td colspan="4">Загрузок пока нет</td></tr>`}</tbody></table></div></section>
+      <section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Защищённый журнал</span><h2>Публикации и скачивания</h2><p class="muted">Хранится 36 месяцев. Содержимое Excel и персональные данные в журнал не записываются.</p></div></div><div class="table-scroll"><table><thead><tr><th>Действие</th><th>Кто</th><th>Объект</th></tr></thead><tbody>${auditRows || `<tr><td colspan="3">Действий пока нет</td></tr>`}</tbody></table></div></section>
       <section class="notice"><strong>Поля требуют сверки с обезличенными Excel</strong><p>Используются синтетические файлы. Пока не подтверждены: ${escapeHtml(unverified.join(", "))}.</p></section>
     </main>
   </div>`;

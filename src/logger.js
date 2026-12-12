@@ -1,10 +1,18 @@
 const LEVEL_PRIORITY = { INFO: 10, WARNING: 20, ERROR: 30 };
 
+const SAFE_DETAIL_FIELDS = new Set([
+  "action", "actorId", "ageMs", "attempt", "backupId", "cached", "checkedAuditEntries", "checkedFiles",
+  "code", "correction", "count", "departmentCode", "departmentCount", "environment", "errorCode", "errorCount",
+  "errorName", "eventId", "fileCount", "fileId", "hasCompanySummary", "host", "importId", "jobId", "method",
+  "metrics", "migrations", "month", "periodId", "periods", "periodType", "planId", "port", "position", "previewId",
+  "queued", "remainingSeconds", "removedCount", "removedDrafts", "removedJobs", "removedPreviews", "reportingYear",
+  "requestId", "required", "role", "rowCount", "rows", "scopeCode", "seedEnabled", "signal", "sizeBytes", "skipped",
+  "sourceHash", "sourceType", "targetId", "uploadId", "userId", "vacancies", "version", "versionId", "year"
+]);
+
 function safeDetails(details) {
   return Object.fromEntries(
-    Object.entries(details).filter(([key, value]) =>
-      value !== undefined && !/(password|token|secret|content)/iu.test(key)
-    )
+    Object.entries(details).filter(([key, value]) => value !== undefined && SAFE_DETAIL_FIELDS.has(key))
   );
 }
 
