@@ -14,11 +14,20 @@ import { createWorkforceService } from "../src/business/workforce.js";
 import { createImportService } from "../src/import/service.js";
 import { createMovementTemplate } from "../src/import/xlsx.js";
 import { createLogger } from "../src/logger.js";
+import { createBrandingService } from "../src/branding.js";
+import { vacancyStatusClass } from "../src/auth/views.js";
 
 const config = { appName: "HR analytics", appEnv: "test" };
 const silentOutput = { log() {}, warn() {}, error() {} };
 
-async function withServer(run) {
+test("vacancy publication colors are selected by normalized status", () => {
+  assert.equal(vacancyStatusClass("Оффер"), "vacancy-status-offer");
+  assert.equal(vacancyStatusClass(" СБ "), "vacancy-status-security");
+  assert.equal(vacancyStatusClass("поиск"), "vacancy-status-search");
+  assert.equal(vacancyStatusClass("Иное"), "vacancy-status-other");
+});
+
+async function withServer(run, configOverrides = {}) {
   const storageDirectory = await mkdtemp(join(tmpdir(), "hr-app-storage-"));
   const database = openAuthDatabase(":memory:", { seedTestUsers: true, now: () => new Date("2026-11-14T09:00:00Z") });
   const businessDatabase = openBusinessDatabase(":memory:", { now: () => new Date("2026-11-14T09:00:00Z") });
@@ -26,10 +35,11 @@ async function withServer(run) {
   businessStorage.ensureSyntheticSeed();
   const auth = createAuthService(database, { now: () => new Date("2026-11-14T09:00:00Z") });
   const logger = createLogger("INFO", silentOutput);
+  const branding = createBrandingService({ logoPath: join(storageDirectory, "branding-logo.bin"), logger });
   const admin = createAdminService(database);
   const importer = createImportService({ businessStorage, logger });
   const workforce = createWorkforceService(businessDatabase, { logger, now: () => new Date("2026-11-14T09:00:00Z") });
-  const server = createApp({ config, logger, auth, admin, businessStorage, importer, workforce, startedAt: new Date("2026-11-14T09:00:00Z") });
+  const server = createApp({ config: { ...config, ...configOverrides }, logger, auth, admin, businessStorage, importer, workforce, branding, startedAt: new Date("2026-11-14T09:00:00Z") });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
@@ -76,6 +86,34 @@ test("unknown route and unsupported method return safe error states", async () =
   });
 });
 
+test("production rejects foreign origins and limits automated authentication requests", async () => {
+  await withServer(async (baseUrl) => {
+    const foreign = await fetch(`${baseUrl}/login`, { method: "POST", headers: { origin: "https://foreign.example", "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ login: "hr.test", password: "HrSafe2026Pass" }) });
+    assert.equal(foreign.status, 403);
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const invalid = await fetch(`${baseUrl}/login`, { method: "POST", headers: { origin: "https://hr.example.ru", "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ login: "unknown", password: "wrong" }) });
+      assert.equal(invalid.status, 401);
+    }
+    const limited = await fetch(`${baseUrl}/login`, { method: "POST", headers: { origin: "https://hr.example.ru", "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ login: "hr.test", password: "HrSafe2026Pass" }) });
+    assert.equal(limited.status, 429);
+    assert.equal(limited.headers.get("retry-after"), "60");
+
+    const firstRecovery = await fetch(`${baseUrl}/forgot-password`, { method: "POST", redirect: "manual", headers: { origin: "https://hr.example.ru", "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ identifier: "unknown" }) });
+    assert.equal(firstRecovery.status, 303);
+    const limitedRecovery = await fetch(`${baseUrl}/forgot-password`, { method: "POST", headers: { origin: "https://hr.example.ru", "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ identifier: "unknown" }) });
+    assert.equal(limitedRecovery.status, 429);
+  }, { appEnv: "production", publicOrigin: "https://hr.example.ru", loginSourceLimit: 2, recoverySourceLimit: 1, rateLimitWindowSeconds: 60 });
+});
+
+test("readiness reports a missing or stale backup without exposing paths", async () => {
+  await withServer(async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/health/ready`);
+    assert.equal(response.status, 503);
+    assert.deepEqual((await response.json()).reason, "backup_stale");
+  }, { backupStatusPath: join(tmpdir(), "missing-hr-backup-status.json"), backupMaxAgeHours: 24 });
+});
+
 test("roles receive their start page and direct links are checked on the server", async () => {
   await withServer(async (baseUrl) => {
     const login = await fetch(`${baseUrl}/login`, {
@@ -101,6 +139,28 @@ test("roles receive their start page and direct links are checked on the server"
   });
 });
 
+test("HR grants several department scopes with checkboxes and the server enforces the selection", async () => {
+  await withServer(async (baseUrl) => {
+    const hrLogin = await fetch(`${baseUrl}/login`, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ login: "hr.test", password: "HrSafe2026Pass" }) });
+    const hrCookie = hrLogin.headers.get("set-cookie").split(";")[0];
+    const editPage = await fetch(`${baseUrl}/users/test-manager-a`, { headers: { cookie: hrCookie } });
+    const editHtml = await editPage.text();
+    assert.match(editHtml, /type="checkbox" name="departmentCodes"/u);
+    const csrf = editHtml.match(/name="csrf" value="([^"]+)"/u)?.[1];
+    const form = new URLSearchParams({ csrf, firstName: "Анна", lastName: "Волкова", email: "manager.a.test@example.local", login: "manager.a.test", role: "MANAGER" });
+    form.append("departmentCodes", "A");
+    form.append("departmentCodes", "B");
+    const saved = await fetch(`${baseUrl}/users/test-manager-a`, { method: "POST", redirect: "manual", headers: { cookie: hrCookie, "content-type": "application/x-www-form-urlencoded" }, body: form });
+    assert.equal(saved.status, 303);
+
+    const managerLogin = await fetch(`${baseUrl}/login`, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ login: "manager.a.test", password: "Manager2026Pass" }) });
+    const managerCookie = managerLogin.headers.get("set-cookie").split(";")[0];
+    assert.equal((await fetch(`${baseUrl}/dashboard?department=A`, { headers: { cookie: managerCookie } })).status, 200);
+    assert.equal((await fetch(`${baseUrl}/dashboard?department=B`, { headers: { cookie: managerCookie } })).status, 200);
+    assert.equal((await fetch(`${baseUrl}/dashboard?department=COMPANY`, { headers: { cookie: managerCookie } })).status, 403);
+  });
+});
+
 test("HR and director receive the agreed menus and start pages", async () => {
   await withServer(async (baseUrl) => {
     const loginAs = async (login, password) => fetch(`${baseUrl}/login`, {
@@ -116,18 +176,45 @@ test("HR and director receive the agreed menus and start pages", async () => {
     const hrPage = await fetch(`${baseUrl}/users`, { headers: { cookie: hrCookie } });
     const hrHtml = await hrPage.text();
     assert.match(hrHtml, /Дашборд персонала/u);
-    assert.match(hrHtml, /Планирование персонала/u);
+    assert.doesNotMatch(hrHtml, /Планирование персонала/u);
     assert.match(hrHtml, /Загрузка данных/u);
     assert.match(hrHtml, /Пользователи/u);
 
     const directorLogin = await loginAs("director.test", "Director2026Pass");
-    assert.equal(directorLogin.headers.get("location"), "/dashboard?scope=company");
+    assert.equal(directorLogin.headers.get("location"), "/dashboard?department=COMPANY");
     const directorCookie = directorLogin.headers.get("set-cookie").split(";")[0];
     const directorPage = await fetch(`${baseUrl}/dashboard?scope=company`, { headers: { cookie: directorCookie } });
     const directorHtml = await directorPage.text();
-    assert.match(directorHtml, /Вся компания/u);
+    assert.match(directorHtml, /Компания/u);
+    assert.doesNotMatch(directorHtml, /Дашборд персонала/u);
+    assert.doesNotMatch(directorHtml, /Планирование персонала/u);
     assert.doesNotMatch(directorHtml, /Загрузка данных/u);
     assert.doesNotMatch(directorHtml, /Пользователи/u);
+  });
+});
+
+test("HR uploads a persistent logo while other roles are denied", async () => {
+  await withServer(async (baseUrl) => {
+    const loginAs = async (login, password) => fetch(`${baseUrl}/login`, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ login, password }) });
+    const hrLogin = await loginAs("hr.test", "HrSafe2026Pass");
+    const hrCookie = hrLogin.headers.get("set-cookie").split(";")[0];
+    const page = await fetch(`${baseUrl}/branding`, { headers: { cookie: hrCookie } });
+    const html = await page.text();
+    assert.equal(page.status, 200);
+    assert.match(html, /Логотип сервиса/u);
+    const csrf = html.match(/name="csrf" value="([^"]+)"/u)?.[1];
+    const upload = new FormData();
+    upload.set("csrf", csrf);
+    upload.set("file", new Blob([Buffer.from([137,80,78,71,13,10,26,10,0])], { type: "image/png" }), "logo.png");
+    const saved = await fetch(`${baseUrl}/branding/logo`, { method: "POST", redirect: "manual", headers: { cookie: hrCookie }, body: upload });
+    assert.equal(saved.status, 303);
+    const logo = await fetch(`${baseUrl}/brand-logo`);
+    assert.equal(logo.headers.get("content-type"), "image/png");
+    assert.equal((await logo.arrayBuffer()).byteLength, 9);
+
+    const directorLogin = await loginAs("director.test", "Director2026Pass");
+    const directorCookie = directorLogin.headers.get("set-cookie").split(";")[0];
+    assert.equal((await fetch(`${baseUrl}/branding`, { headers: { cookie: directorCookie } })).status, 403);
   });
 });
 
@@ -270,9 +357,17 @@ test("HR completes upload, mapping, preview and publication through HTTP", async
     const uploads = await fetch(`${baseUrl}/uploads`, { headers: { cookie } });
     const csrf = (await uploads.text()).match(/name="csrf" value="([^"]+)"/u)?.[1];
     const multipart = new FormData(); multipart.set("csrf", csrf); multipart.set("period", "2026-10"); multipart.set("file", new Blob([createMovementTemplate("2026-10")]), "acceptance.xlsx");
-    const mappingResponse = await fetch(`${baseUrl}/uploads/preview`, { method: "POST", headers: { cookie }, body: multipart });
-    assert.equal(mappingResponse.status, 200);
-    const mappingHtml = await mappingResponse.text();
+    const queuedResponse = await fetch(`${baseUrl}/uploads/preview`, { method: "POST", redirect: "manual", headers: { cookie }, body: multipart });
+    assert.equal(queuedResponse.status, 303);
+    assert.match(queuedResponse.headers.get("location"), /^\/uploads\/jobs\//u);
+    let mappingHtml = "";
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      const mappingResponse = await fetch(`${baseUrl}${queuedResponse.headers.get("location")}`, { headers: { cookie } });
+      mappingHtml = await mappingResponse.text();
+      if (mappingHtml.includes("Сопоставьте столбцы")) break;
+      assert.match(mappingHtml, /Ожидает проверки|Проверка выполняется/u);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
     assert.match(mappingHtml, /Сопоставьте столбцы/u);
     const draftId = mappingHtml.match(/name="draftId" value="([^"]+)"/u)?.[1];
     const headers = ["Код подразделения", "Период", "Численность", "Приёмы", "Увольнения", "Текучесть", "Прирост"];
@@ -290,7 +385,7 @@ test("HR completes upload, mapping, preview and publication through HTTP", async
   });
 });
 
-test("three roles complete the dashboard and plan confirmation scenario", async () => {
+test("three roles can use the dashboard while planning remains unavailable", async () => {
   await withServer(async (baseUrl) => {
     const loginAs = async (login, password) => fetch(`${baseUrl}/login`, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ login, password }) });
     const managerLogin = await loginAs("manager.a.test", "Manager2026Pass");
@@ -298,67 +393,114 @@ test("three roles complete the dashboard and plan confirmation scenario", async 
     const dashboard = await fetch(`${baseUrl}/dashboard?department=A&period=2026-09&compare=2026-08`, { headers: { cookie: managerCookie } });
     const dashboardHtml = await dashboard.text();
     assert.match(dashboardHtml, /Прирост с начала года/u);
-    assert.match(dashboardHtml, /\+3 п\. п\./u);
     assert.match(dashboardHtml, /synthetic-closed/u);
-    assert.match(dashboardHtml, /История опубликованных значений/u);
-    assert.match(dashboardHtml, /class="chart-point"/u);
+    assert.match(dashboardHtml, /HR аналитика/u);
+    assert.doesNotMatch(dashboardHtml, /Дашборд персонала/u);
+    assert.doesNotMatch(dashboardHtml, /Аналитика персонала/u);
+    assert.match(dashboardHtml, /class="dashboard-filter-logo"/u);
+    assert.match(dashboardHtml, /class="dashboard-heading"><h1>HR аналитика<\/h1><p>Период:/u);
+    assert.doesNotMatch(dashboardHtml, /<aside class="sidebar"><div class="brand">/u);
+    assert.match(dashboardHtml, /data-sidebar-toggle/u);
+    assert.match(dashboardHtml, /Период: январь — сентябрь 2026/u);
+    assert.match(dashboardHtml, /name="month"/u);
+    assert.match(dashboardHtml, /name="year"/u);
+    assert.match(dashboardHtml, /Численность на конец месяца/u);
+    assert.match(dashboardHtml, /Приёмы и увольнения по месяцам/u);
+    assert.match(dashboardHtml, /class="dashboard-line-chart"/u);
+    assert.match(dashboardHtml, /class="dashboard-line-month"/u);
+    assert.match(dashboardHtml, /class="movement-chart"/u);
+    assert.match(dashboardHtml, /Количество вакансий/u);
+    assert.match(dashboardHtml, /Количество сотрудников на ИС/u);
+    assert.doesNotMatch(dashboardHtml, /Планирование персонала/u);
+    assert.match(dashboardHtml, /Список по подразделениям/u);
+    assert.match(dashboardHtml, /Причины увольнений/u);
+    assert.match(dashboardHtml, /Группы стажа|За выбранный период данных о причинах увольнений нет/u);
+    assert.match(dashboardHtml, /Синтетическая вакансия/u);
+    assert.doesNotMatch(dashboardHtml, /№ SYN-001/u);
+    assert.match(dashboardHtml, /15,0<\/span><span class="metric-unit">%/u);
+    assert.match(dashboardHtml, /class="turnover-plan"><small>План<\/small><strong>Нет данных<\/strong>/u);
+    assert.match(dashboardHtml, /Прирост с начала года[\s\S]*?<div class="growth-value"><strong>\+4<\/strong><small>чел\.<\/small>/u);
+    assert.match(dashboardHtml, /Укомплектованность[\s\S]*?97,0<\/span><span class="metric-unit">%[\s\S]*?<small>План<\/small><strong>Нет данных<\/strong>[\s\S]*?<small>Откл\.<\/small><strong>Нет данных<\/strong>/u);
+    assert.match(dashboardHtml, /class="turnover-deviation neutral"><small>Откл\.<\/small><strong>Нет данных<\/strong>/u);
+    assert.doesNotMatch(dashboardHtml, /п\. п\./u);
+    assert.doesNotMatch(dashboardHtml, /class="brand"[^>]*>[\s\S]*?<span>Аналитика по движению сотрудников<\/span>/u);
+    assert.ok(dashboardHtml.indexOf('class="dashboard-totals"') < dashboardHtml.indexOf('class="dashboard-analysis"'));
+    assert.ok(dashboardHtml.indexOf('class="termination-reasons"') < dashboardHtml.indexOf('class="dashboard-panel vacancy-register"'));
+    assert.match(dashboardHtml, /class="metric-number"/u);
+    assert.match(dashboardHtml, /class="metric-unit">чел\.<\/span>/u);
+    const stylesheet = await fetch(`${baseUrl}/app.css`);
+    const stylesheetText = await stylesheet.text();
+    assert.match(stylesheetText, /\.dashboard-layout\{display:grid;grid-template-columns:220px/u);
+    assert.match(stylesheetText, /\.workspace-header\.actions-only\{justify-content:flex-end/u);
+    assert.match(stylesheetText, /\.app-shell\.sidebar-collapsed\{grid-template-columns:minmax\(0,1fr\)\}/u);
+    assert.match(stylesheetText, /\.sidebar-collapsed>\.workspace\{grid-column:1;width:100%;max-width:none\}/u);
+    assert.match(stylesheetText, /\.sidebar-collapsed \.dashboard-layout,\.sidebar-collapsed \.dashboard-content/u);
+    assert.match(stylesheetText, /\.sidebar-collapsed \.dashboard-kpis>\*,\.sidebar-collapsed \.dashboard-totals>\*/u);
+    const clientScript = await fetch(`${baseUrl}/auth.js`);
+    const clientScriptText = await clientScript.text();
+    assert.match(clientScriptText, /hr-analytics-sidebar-collapsed/u);
+    assert.match(stylesheetText, /\.dashboard-kpi\.green/u);
+    assert.match(stylesheetText, /\.dashboard-kpi\.blue/u);
+    assert.match(stylesheetText, /\.dashboard-total\.yellow/u);
+    assert.match(stylesheetText, /\.negative strong[^}]*#f59e5b/u);
+    assert.match(stylesheetText, /\.headcount-kpi \.headcount-value>\.metric-number\{font-weight:750\}/u);
+    assert.match(stylesheetText, /\.dashboard-analysis\{grid-template-columns:repeat\(2,minmax\(0,1fr\)\);width:100%\}/u);
+    assert.match(stylesheetText, /\.turnover-plan\{[^}]*rgba\(183,192,208,\.08\)[^}]*border-radius:9px/u);
+    assert.match(stylesheetText, /\.movement-summary h2\{min-height:42px[^}]*font-size:16px/u);
+    assert.match(stylesheetText, /\.dashboard-totals\{grid-template-columns:minmax\(260px,1\.6fr\) repeat\(3,minmax\(0,1fr\)\)\}/u);
+    assert.match(stylesheetText, /\.turnover-plan\{[^}]*min-width:118px[^}]*margin-top:14px/u);
+    assert.match(stylesheetText, /\.vacancy-table table\{width:100%;min-width:760px;table-layout:fixed\}/u);
+    assert.match(stylesheetText, /\.tenure-0\{background:#d5b96a\}/u);
+    assert.match(stylesheetText, /\.tenure-2\{background:#52b8ff\}/u);
+    assert.match(stylesheetText, /\.turnover-deviation\.favorable strong\{color:#62d6a5\}/u);
+    assert.match(stylesheetText, /\.turnover-deviation\.unfavorable strong\{color:#f59e5b\}/u);
+    assert.doesNotMatch(dashboardHtml, /class="vacancy-groups"/u);
+    assert.match(stylesheetText, /@media\(max-width:600px\)\{\.dashboard-filter-form\{grid-template-columns:1fr\}/u);
+
+    const selectedByMonthAndYear = await fetch(`${baseUrl}/dashboard?department=A&month=09&year=2026`, { headers: { cookie: managerCookie } });
+    const selectedHtml = await selectedByMonthAndYear.text();
+    assert.match(selectedHtml, /Период: январь — сентябрь 2026/u);
+    assert.match(selectedHtml, /<option value="09" selected>Сентябрь<\/option>/u);
+
+    const negativeDashboard = await fetch(`${baseUrl}/dashboard?department=A&period=2025-09`, { headers: { cookie: managerCookie } });
+    const negativeHtml = await negativeDashboard.text();
+    assert.match(negativeHtml, /<aside class="negative">[\s\S]*?<strong>-2<\/strong>/u);
+    assert.match(negativeHtml, /<span class="negative"><strong>-1<\/strong><small>Баланс<\/small>/u);
 
     const planning = await fetch(`${baseUrl}/planning`, { headers: { cookie: managerCookie } });
-    const planningHtml = await planning.text();
-    const csrf = planningHtml.match(/name="csrf" value="([^"]+)"/u)?.[1];
-    const planId = planningHtml.match(/action="\/planning\/([^/]+)\/confirm"/u)?.[1];
-    const version = planningHtml.match(new RegExp(`action="/planning/${planId}/confirm"[\\s\\S]*?name="expectedVersion" value="(\\d+)"`, "u"))?.[1];
-    assert.ok(csrf && planId && version);
-    assert.match(planningHtml, /Укомплектованность/u);
-    assert.match(planningHtml, /Изменить план/u);
-    const confirmed = await fetch(`${baseUrl}/planning/${planId}/confirm`, { method: "POST", redirect: "manual", headers: { cookie: managerCookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ csrf, expectedVersion: version }) });
-    assert.equal(confirmed.status, 303);
+    assert.equal(planning.status, 404);
 
     const directorLogin = await loginAs("director.test", "Director2026Pass");
     const directorCookie = directorLogin.headers.get("set-cookie").split(";")[0];
-    const directorPlanning = await fetch(`${baseUrl}/planning`, { headers: { cookie: directorCookie } });
-    const directorHtml = await directorPlanning.text();
-    assert.match(directorHtml, /Подтверждён/u);
-    assert.match(directorHtml, /Только просмотр/u);
-    assert.match(directorHtml, /<strong>B<\/strong>/u);
-    assert.doesNotMatch(directorHtml, />Подтвердить</u);
-
     const directorDashboard = await fetch(`${baseUrl}/dashboard?period=2026-09&compare=2025-09`, { headers: { cookie: directorCookie } });
     const directorDashboardHtml = await directorDashboard.text();
-    assert.match(directorDashboardHtml, /Сводка исполнительного директора/u);
-    assert.match(directorDashboardHtml, /Разрез компании/u);
+    assert.match(directorDashboardHtml, /HR аналитика/u);
+    assert.match(directorDashboardHtml, /Период: январь — сентябрь 2026 · Компания/u);
     assert.match(directorDashboardHtml, /Подразделение A/u);
     assert.match(directorDashboardHtml, /Подразделение B/u);
 
     const missingComparison = await fetch(`${baseUrl}/dashboard?period=2026-09&compare=2024-09`, { headers: { cookie: directorCookie } });
     assert.match(await missingComparison.text(), /Нет данных/u);
 
-    const deniedEdit = await fetch(`${baseUrl}/planning/save`, { method: "POST", headers: { cookie: directorCookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ csrf: directorHtml.match(/name="csrf" value="([^"]+)"/u)?.[1], departmentCode: "A", month: "2026-12", plannedHeadcount: "60", expectedVersion: "1" }) });
-    assert.equal(deniedEdit.status, 403);
-    assert.match(await deniedEdit.text(), /только руководитель своего подразделения/u);
+    const deniedEdit = await fetch(`${baseUrl}/planning/save`, { method: "POST", headers: { cookie: directorCookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams() });
+    assert.equal(deniedEdit.status, 404);
 
     const hrLogin = await loginAs("hr.test", "HrSafe2026Pass");
     const hrCookie = hrLogin.headers.get("set-cookie").split(";")[0];
     const hrPlanning = await fetch(`${baseUrl}/planning`, { headers: { cookie: hrCookie } });
-    assert.match(await hrPlanning.text(), /Подтверждён/u);
+    assert.equal(hrPlanning.status, 404);
   });
 });
 
-test("manager form keeps invalid input and foreign plan remains protected", async () => {
+test("removed planning endpoints are unavailable to managers", async () => {
   await withServer(async (baseUrl) => {
     const login = await fetch(`${baseUrl}/login`, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ login: "manager.a.test", password: "Manager2026Pass" }) });
     const cookie = login.headers.get("set-cookie").split(";")[0];
     const planning = await fetch(`${baseUrl}/planning`, { headers: { cookie } });
-    const html = await planning.text();
-    const csrf = html.match(/name="csrf" value="([^"]+)"/u)?.[1];
-    const version = html.match(/name="month" value="2026-12"[\s\S]*?name="expectedVersion" value="(\d+)"/u)?.[1] || html.match(/name="expectedVersion" value="(\d+)"[\s\S]*?name="plannedHeadcount"/u)?.[1];
-    const invalid = await fetch(`${baseUrl}/planning/save`, { method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ csrf, departmentCode: "A", month: "2026-12", plannedHeadcount: "", expectedVersion: version || "1" }) });
-    assert.equal(invalid.status, 422);
-    const invalidHtml = await invalid.text();
-    assert.match(invalidHtml, /План не сохранён/u);
-    assert.match(invalidHtml, /Последнее сохранённое значение осталось без изменений/u);
-    const foreign = await fetch(`${baseUrl}/planning/save`, { method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ csrf, departmentCode: "B", month: "2026-12", plannedHeadcount: "44", expectedVersion: "0" }) });
-    assert.equal(foreign.status, 403);
-    assert.match(await foreign.text(), /только руководитель своего подразделения/u);
+    assert.equal(planning.status, 404);
+    const save = await fetch(`${baseUrl}/planning/save`, { method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams() });
+    assert.equal(save.status, 404);
+    const confirm = await fetch(`${baseUrl}/planning/old-plan/confirm`, { method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams() });
+    assert.equal(confirm.status, 404);
   });
 });

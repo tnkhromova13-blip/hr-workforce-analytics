@@ -53,32 +53,56 @@ function cellColumn(reference) {
   return result - 1;
 }
 
-export function parseXlsx(buffer) {
+function sheetRows(sheet, shared) {
+  const rows = [];
+  for (const rowMatch of sheet.matchAll(/<row\b([^>]*)>([\s\S]*?)<\/row>/gu)) {
+    const rowNumber = Number(rowMatch[1].match(/\br="(\d+)"/u)?.[1] || rows.length + 1);
+    const row = [];
+    for (const cell of rowMatch[2].matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/gu)) {
+      const reference = cell[1].match(/\br="([A-Z]+\d+)"/u)?.[1];
+      if (!reference) continue;
+      const type = cell[1].match(/\bt="([^"]+)"/u)?.[1];
+      const raw = cell[2]?.match(/<v\b[^>]*>([\s\S]*?)<\/v>/u)?.[1] ?? cell[2]?.match(/<t\b[^>]*>([\s\S]*?)<\/t>/u)?.[1] ?? "";
+      let value = type === "s" ? shared[Number(raw)] ?? "" : xmlText(raw);
+      if (!new Set(["s", "inlineStr", "str", "b"]).has(type) && value !== "" && Number.isFinite(Number(value))) value = Number(value);
+      if (type === "b") value = value === "1";
+      row[cellColumn(reference)] = value;
+    }
+    rows[rowNumber - 1] = row.map((value) => value ?? "");
+  }
+  return rows.map((row) => row || []);
+}
+
+export function parseWorkbookXlsx(buffer) {
   const files = unzip(buffer);
   const workbook = files.get("xl/workbook.xml")?.toString("utf8");
   const relationships = files.get("xl/_rels/workbook.xml.rels")?.toString("utf8");
   if (!workbook || !relationships) throw new XlsxError("FAKE_FORMAT", "В книге отсутствует описание листов");
-  const sheetTag = workbook.match(/<sheet\b[^>]*\br:id="([^"]+)"[^>]*>/u)?.[0] || workbook.match(/<sheet\b[^>]*>/u)?.[0] || "";
-  const relationshipId = sheetTag.match(/\br:id="([^"]+)"/u)?.[1];
-  const sheetName = xmlText(sheetTag.match(/\bname="([^"]+)"/u)?.[1] || "Первый лист");
-  const target = relationships.match(new RegExp(`<Relationship\\b[^>]*Id="${relationshipId}"[^>]*Target="([^"]+)"`, "u"))?.[1];
-  const sheetPath = target?.startsWith("/") ? target.slice(1) : `xl/${target || "worksheets/sheet1.xml"}`.replaceAll("xl/../", "");
-  const sheet = files.get(sheetPath)?.toString("utf8");
-  if (!sheet) throw new XlsxError("FAKE_FORMAT", "Первый лист книги не найден");
   const sharedXml = files.get("xl/sharedStrings.xml")?.toString("utf8") || "";
   const shared = [...sharedXml.matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/gu)].map((match) => xmlText([...match[1].matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/gu)].map((part) => part[1]).join("")));
-  const rows = [];
-  for (const rowMatch of sheet.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/gu)) {
-    const row = [];
-    for (const cell of rowMatch[1].matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/gu)) {
-      const reference = cell[1].match(/\br="([A-Z]+\d+)"/u)?.[1];
-      if (!reference) continue;
-      const type = cell[1].match(/\bt="([^"]+)"/u)?.[1];
-      const raw = cell[2]?.match(/<v>([\s\S]*?)<\/v>/u)?.[1] ?? cell[2]?.match(/<t\b[^>]*>([\s\S]*?)<\/t>/u)?.[1] ?? "";
-      row[cellColumn(reference)] = type === "s" ? shared[Number(raw)] ?? "" : xmlText(raw);
-    }
-    rows.push(row.map((value) => value ?? ""));
+  const targets = new Map([...relationships.matchAll(/<Relationship\b([^>]*)\/?>(?:<\/Relationship>)?/gu)].map((match) => {
+    const id = match[1].match(/\bId="([^"]+)"/u)?.[1];
+    const target = match[1].match(/\bTarget="([^"]+)"/u)?.[1];
+    return [id, target];
+  }).filter(([id, target]) => id && target));
+  const sheets = [];
+  for (const match of workbook.matchAll(/<sheet\b([^>]*)\/?>(?:<\/sheet>)?/gu)) {
+    const name = xmlText(match[1].match(/\bname="([^"]+)"/u)?.[1] || "Лист");
+    const relationshipId = match[1].match(/\br:id="([^"]+)"/u)?.[1];
+    const target = targets.get(relationshipId);
+    const path = target?.startsWith("/") ? target.slice(1) : `xl/${target || "worksheets/sheet1.xml"}`.replaceAll("xl/../", "");
+    const xml = files.get(path)?.toString("utf8");
+    if (!xml) throw new XlsxError("FAKE_FORMAT", `Лист «${name}» не найден`);
+    sheets.push({ name, rows: sheetRows(xml, shared) });
   }
+  if (!sheets.length) throw new XlsxError("NO_DATA", "В книге нет листов с данными");
+  return { sheets };
+}
+
+export function parseXlsx(buffer) {
+  const first = parseWorkbookXlsx(buffer).sheets[0];
+  const sheetName = first.name;
+  const rows = first.rows;
   if (rows.length < 2) throw new XlsxError("NO_DATA", "В книге нет строк данных");
   return { sheetName, headers: rows[0].map((value) => String(value).trim()), rows: rows.slice(1) };
 }
@@ -121,18 +145,26 @@ function escapeXml(value) {
   return String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 
-export function createMovementTemplate(period = "2026-08", dataRows = [["A", period, 48, 5, 3, 12, 2]], headers = ["Код подразделения", "Период", "Численность", "Приёмы", "Увольнения", "Текучесть", "Прирост"]) {
-  const values = [headers, ...dataRows];
-  const sheetRows = values.map((row, rowIndex) => `<row r="${rowIndex + 1}">${row.map((value, columnIndex) => {
-    let number = columnIndex + 1; let column = "";
-    while (number) { column = String.fromCharCode(65 + ((number - 1) % 26)) + column; number = Math.floor((number - 1) / 26); }
-    return typeof value === "number" ? `<c r="${column}${rowIndex + 1}"><v>${value}</v></c>` : `<c r="${column}${rowIndex + 1}" t="inlineStr"><is><t>${escapeXml(value)}</t></is></c>`;
-  }).join("")}</row>`).join("");
-  return zipStored([
-    ["[Content_Types].xml", `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`],
-    ["_rels/.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
-    ["xl/workbook.xml", `<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Движение" sheetId="1" r:id="rId1"/></sheets></workbook>`],
-    ["xl/_rels/workbook.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`],
-    ["xl/worksheets/sheet1.xml", `<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${sheetRows}</sheetData></worksheet>`]
-  ]);
+export function createWorkbookXlsx(sheets) {
+  if (!Array.isArray(sheets) || !sheets.length) throw new TypeError("Нужен хотя бы один лист");
+  const entries = [];
+  const overrides = sheets.map((_, index) => `<Override PartName="/xl/worksheets/sheet${index + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("");
+  entries.push(["[Content_Types].xml", `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${overrides}</Types>`]);
+  entries.push(["_rels/.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`]);
+  entries.push(["xl/workbook.xml", `<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheets.map((sheet, index) => `<sheet name="${escapeXml(sheet.name)}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`).join("")}</sheets></workbook>`]);
+  entries.push(["xl/_rels/workbook.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_, index) => `<Relationship Id="rId${index + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${index + 1}.xml"/>`).join("")}</Relationships>`]);
+  sheets.forEach((sheet, sheetIndex) => {
+    const sheetRows = sheet.rows.map((row, rowIndex) => `<row r="${rowIndex + 1}">${row.map((value, columnIndex) => {
+      if (value === undefined || value === null || value === "") return "";
+      let number = columnIndex + 1; let column = "";
+      while (number) { column = String.fromCharCode(65 + ((number - 1) % 26)) + column; number = Math.floor((number - 1) / 26); }
+      return typeof value === "number" ? `<c r="${column}${rowIndex + 1}"><v>${value}</v></c>` : `<c r="${column}${rowIndex + 1}" t="inlineStr"><is><t>${escapeXml(value)}</t></is></c>`;
+    }).join("")}</row>`).join("");
+    entries.push([`xl/worksheets/sheet${sheetIndex + 1}.xml`, `<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${sheetRows}</sheetData></worksheet>`]);
+  });
+  return zipStored(entries);
+}
+
+export function createMovementTemplate(period = "2026-08", dataRows = [["A", period, 48, 5, 3, 12, 2]], headers = ["Код подразделения", "Период", "Численность", "Приёмы", "Увольнения", "Текучесть", "Прирост"], sheetName = "Движение") {
+  return createWorkbookXlsx([{ name: sheetName, rows: [headers, ...dataRows] }]);
 }

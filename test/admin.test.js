@@ -27,9 +27,48 @@ test("duplicates and the last active HR are protected", () => {
   const database = openAuthDatabase(":memory:", { seedTestUsers: true });
   const admin = createAdminService(database);
   try {
-    assert.throws(() => admin.createUser("test-hr", { firstName: "Дубль", lastName: "Логина", email: "new@example.local", login: "hr.test", role: "DIRECTOR", departmentCode: "" }), (error) => error.code === "LOGIN_CONFLICT");
+    assert.throws(() => admin.createUser("test-hr", { firstName: "Дубль", lastName: "Логина", email: "new@example.local", login: "hr.test", role: "DIRECTOR", departmentCode: "COMPANY" }), (error) => error.code === "LOGIN_CONFLICT");
     assert.throws(() => admin.archiveUser("test-hr", "test-hr"), (error) => error.code === "LAST_HR");
     assert.equal(admin.getUser("test-hr").status, "ACTIVE");
+  } finally { database.close(); }
+});
+
+test("data access is stored for every role", () => {
+  const database = openAuthDatabase(":memory:", { seedTestUsers: true });
+  const admin = createAdminService(database);
+  try {
+    const company = admin.createUser("test-hr", { firstName: "Анна", lastName: "Вся", email: "all@example.local", login: "all.director", role: "DIRECTOR", departmentCode: "COMPANY" });
+    const restricted = admin.createUser("test-hr", { firstName: "Ирина", lastName: "Офис", email: "office@example.local", login: "office.hr", role: "HR", departmentCode: "A" });
+    assert.equal(company.user.department_code, "COMPANY");
+    assert.equal(restricted.user.department_code, "A");
+  } finally { database.close(); }
+});
+
+test("HR assigns several departments and changing access ends active sessions", () => {
+  const database = openAuthDatabase(":memory:", { seedTestUsers: true });
+  const admin = createAdminService(database);
+  const auth = createAuthService(database);
+  try {
+    const created = admin.createUser("test-hr", { firstName: "Ольга", lastName: "Два", email: "two@example.local", login: "two.manager", role: "MANAGER", departmentCodes: ["B", "A"] });
+    assert.deepEqual(created.user.department_codes, ["A", "B"]);
+    const signedIn = auth.login("two.manager", created.temporaryPassword);
+    assert.equal(signedIn.status, "success");
+    assert.deepEqual(signedIn.user.department_codes, ["A", "B"]);
+    assert.ok(auth.getSession(signedIn.session.token));
+
+    admin.updateUser("test-hr", created.user.id, { firstName: "Ольга", lastName: "Два", email: "two@example.local", login: "two.manager", role: "MANAGER", departmentCodes: ["B"] });
+    assert.deepEqual(admin.getUser(created.user.id).department_codes, ["B"]);
+    assert.equal(auth.getSession(signedIn.session.token), null);
+  } finally { database.close(); }
+});
+
+test("company access supersedes individual department checkboxes", () => {
+  const database = openAuthDatabase(":memory:", { seedTestUsers: true });
+  const admin = createAdminService(database);
+  try {
+    const created = admin.createUser("test-hr", { firstName: "Вера", lastName: "Компания", email: "company@example.local", login: "company.viewer", role: "DIRECTOR", departmentCodes: ["A", "COMPANY", "B"] });
+    assert.deepEqual(created.user.department_codes, ["COMPANY"]);
+    assert.equal(created.user.department_code, "COMPANY");
   } finally { database.close(); }
 });
 

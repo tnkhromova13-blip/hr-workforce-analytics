@@ -15,8 +15,14 @@ function sha256(value) {
 export function createAuthService(database, { sessionIdleMinutes = 30, now = () => new Date() } = {}) {
   const dummy = hashPassword("DummyPassword2026");
 
+  function withDepartments(user) {
+    if (!user) return null;
+    const departmentCodes = database.prepare("SELECT department_code FROM user_departments WHERE user_id = ? ORDER BY department_code").all(user.id || user.user_id).map((row) => row.department_code);
+    return { ...user, department_codes: departmentCodes.length ? departmentCodes : (user.department_code ? [user.department_code] : ["COMPANY"]) };
+  }
+
   function findUserByLogin(login) {
-    return database.prepare("SELECT * FROM users WHERE login_normalized = ?").get(normalizeLogin(login));
+    return withDepartments(database.prepare("SELECT * FROM users WHERE login_normalized = ?").get(normalizeLogin(login)));
   }
 
   function getFailure(loginHash, currentTime) {
@@ -115,7 +121,7 @@ export function createAuthService(database, { sessionIdleMinutes = 30, now = () 
       database.prepare("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?")
         .run(currentTime.toISOString(), tokenHash);
     }
-    return { ...session, tokenHash };
+    return { ...withDepartments(session), tokenHash };
   }
 
   function changePassword({ session, currentPassword, newPassword, repeatedPassword }) {

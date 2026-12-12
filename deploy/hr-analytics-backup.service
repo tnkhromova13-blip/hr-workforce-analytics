@@ -1,0 +1,19 @@
+[Unit]
+Description=Encrypted backup of HR analytics
+After=hr-analytics.service
+
+[Service]
+Type=oneshot
+User=hr-backup
+Group=hr-backup
+WorkingDirectory=/opt/hr-analytics/current
+EnvironmentFile=/etc/hr-analytics/hr-analytics.env
+EnvironmentFile=/etc/hr-analytics/backup-secret.env
+ExecStart=/usr/bin/node scripts/backup.js
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/var/lib/hr-analytics
+ReadWritePaths=/var/backups/hr-analytics /var/log/hr-analytics
+UMask=0077

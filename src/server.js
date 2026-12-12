@@ -9,6 +9,7 @@ import { createWorkforceService } from "./business/workforce.js";
 import { createImportService } from "./import/service.js";
 import { loadConfig } from "./config.js";
 import { createLogger } from "./logger.js";
+import { createBrandingService } from "./branding.js";
 
 async function checkDependency(config, logger) {
   if (!config.dependencyUrl) return;
@@ -56,11 +57,12 @@ export async function start({ envPath = ".env", processEnv = process.env, output
     });
     const importer = createImportService({ businessStorage, logger });
     const workforce = createWorkforceService(businessDatabase, { logger });
+    const branding = createBrandingService({ logoPath: config.brandingLogoPath, logger });
     if (config.seedBusinessData) businessStorage.ensureSyntheticSeed();
     const integrity = businessStorage.verifyIntegrity();
     logger.info("business_storage_ready", "Бизнес-хранилище готово", { migrations: 2, seedEnabled: config.seedBusinessData, checkedFiles: integrity.checkedFiles });
 
-    const server = createApp({ config, logger, auth, admin, businessStorage, importer, workforce });
+    const server = createApp({ config, logger, auth, admin, businessStorage, importer, workforce, branding });
     await new Promise((resolve, reject) => {
       server.once("listening", resolve);
       server.once("error", reject);

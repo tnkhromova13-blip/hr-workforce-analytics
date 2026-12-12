@@ -15,6 +15,36 @@ async function fixture() {
   const database = openBusinessDatabase(":memory:", { now });
   const storage = createBusinessStorage(database, { storageRoot: directory, maxFileBytes: 10 * 1024 * 1024, logger, now });
   storage.ensureSyntheticSeed();
+  storage.createUploadVersion({
+    sourceType: "movement", originalFilename: "synthetic-turnover-plan.json", content: Buffer.from("{}"),
+    periods: ["2026-08", "2026-09"], isSynthetic: true, unverifiedFields: [], createdBy: "test-hr",
+    metrics: [
+      { scopeCode: "A", metricCode: "turnover_plan", periodType: "MONTH", periodId: "2026-08", value: 5, unit: "percent" },
+      { scopeCode: "A", metricCode: "turnover_plan", periodType: "MONTH", periodId: "2026-09", value: 5, unit: "percent" }
+    ]
+  });
+  storage.createUploadVersion({
+    sourceType: "movement", originalFilename: "synthetic-history-2025.json", content: Buffer.from("{}"),
+    periods: ["2025-01", "2025-02"], isSynthetic: true, unverifiedFields: [], createdBy: "test-hr",
+    metrics: [
+      { scopeCode: "A", metricCode: "headcount", periodType: "MONTH", periodId: "2025-01", value: 40, unit: "people" },
+      { scopeCode: "A", metricCode: "hires", periodType: "MONTH", periodId: "2025-01", value: 2, unit: "people" },
+      { scopeCode: "A", metricCode: "dismissals", periodType: "MONTH", periodId: "2025-01", value: 1, unit: "people" },
+      { scopeCode: "A", metricCode: "turnover", periodType: "MONTH", periodId: "2025-01", value: 2.5, unit: "percent" },
+      { scopeCode: "A", metricCode: "headcount", periodType: "MONTH", periodId: "2025-02", value: 43, unit: "people" },
+      { scopeCode: "A", metricCode: "hires", periodType: "MONTH", periodId: "2025-02", value: 4, unit: "people" },
+      { scopeCode: "A", metricCode: "dismissals", periodType: "MONTH", periodId: "2025-02", value: 2, unit: "people" },
+      { scopeCode: "A", metricCode: "turnover", periodType: "MONTH", periodId: "2025-02", value: 3.5, unit: "percent" }
+    ]
+  });
+  storage.importTerminationReasons({
+    filename: "termination-reasons.xlsx", content: Buffer.from("termination-reasons-test"), year: "2026", createdBy: "test-hr",
+    records: [
+      { sourceRow: 2, periodId: "2026-08", departmentCode: "A", tenureGroup: "до 3 мес", reason: "Не устраивает ЗП" },
+      { sourceRow: 3, periodId: "2026-09", departmentCode: "A", tenureGroup: "1 - 3 года", reason: "Не устраивает ЗП" },
+      { sourceRow: 4, periodId: "2026-09", departmentCode: "B", tenureGroup: "свыше 3 лет", reason: "Смена деятельности" }
+    ]
+  });
   return { directory, database, workforce: createWorkforceService(database, { logger, now }) };
 }
 
@@ -25,9 +55,33 @@ test("dashboard returns published values, comparison and vacancy snapshots", asy
     assert.equal(result.metrics.find((item) => item.code === "headcount").value, 50);
     assert.equal(result.metrics.find((item) => item.code === "turnover").delta, 3);
     assert.equal(result.metrics.find((item) => item.code === "growth").value, 4);
-    assert.deepEqual(result.metrics.find((item) => item.code === "headcount").trend.map((item) => item.period_id), ["2025-09", "2026-08", "2026-09"]);
+    assert.deepEqual(result.metrics.find((item) => item.code === "headcount").trend.map((item) => item.period_id), ["2026-08", "2026-09"]);
     assert.equal(result.vacancies[0].status, "synthetic-closed");
+    assert.equal(result.vacancies[0].title, "Синтетическая вакансия");
+    assert.equal(result.vacancies[0].department_name, "Подразделение A");
+    assert.equal(result.vacancySnapshot.periodId, "2026-09");
+    assert.equal(result.vacancySnapshot.count, 4);
+    assert.equal(result.yearToDateMetrics.find((item) => item.code === "hires").value, 9);
+    assert.equal(result.yearToDateMetrics.find((item) => item.code === "dismissals").value, 5);
+    assert.equal(result.yearToDateMetrics.find((item) => item.code === "turnover").value, 27);
+    assert.equal(result.metrics.find((item) => item.code === "turnover_plan").value, 5);
+    assert.equal(result.turnoverPlanYtd, 10);
+    assert.equal(result.terminationReasons.total, 2);
+    assert.equal(result.terminationReasons.reasons[0].reason, "Не устраивает ЗП");
+    assert.equal(result.terminationReasons.reasons[0].total, 2);
     assert.ok(result.updatedAt);
+  } finally { context.database.close(); await rm(context.directory, { recursive: true, force: true }); }
+});
+
+test("historical year keeps its monthly charts and year-to-date totals after a newer year is loaded", async () => {
+  const context = await fixture();
+  try {
+    const result = context.workforce.getDashboard({ userId: "test-manager-a", role: "MANAGER", departmentCode: "A" }, { scopeCode: "A", periodType: "MONTH", periodId: "2025-02" });
+    assert.deepEqual(result.metrics.find((item) => item.code === "headcount").trend.map((item) => item.period_id), ["2025-01", "2025-02", "2025-09"]);
+    assert.equal(result.yearToDateMetrics.find((item) => item.code === "hires").value, 6);
+    assert.equal(result.yearToDateMetrics.find((item) => item.code === "dismissals").value, 3);
+    assert.equal(result.yearToDateMetrics.find((item) => item.code === "turnover").value, 6);
+    assert.deepEqual(result.metrics.find((item) => item.code === "hires").trend.filter((item) => item.period_id <= "2025-02").map((item) => item.value), [2, 4]);
   } finally { context.database.close(); await rm(context.directory, { recursive: true, force: true }); }
 });
 
@@ -54,6 +108,37 @@ test("manager cannot read another department while director can", async () => {
     assert.throws(() => context.workforce.getDashboard({ userId: "manager", role: "MANAGER", departmentCode: "A" }, { scopeCode: "B", periodType: "MONTH", periodId: "2026-09" }), (error) => error.code === "ACCESS_DENIED");
     const company = context.workforce.getDashboard({ userId: "director", role: "DIRECTOR", departmentCode: null }, { scopeCode: "COMPANY", periodType: "MONTH", periodId: "2026-09" });
     assert.equal(company.metrics.find((item) => item.code === "headcount").value, 80);
+    assert.equal(company.yearToDateMetrics.find((item) => item.code === "hires").value, 13);
+    assert.equal(company.yearToDateMetrics.find((item) => item.code === "dismissals").value, 9);
+    assert.equal(company.yearToDateMetrics.find((item) => item.code === "turnover").value, 22);
+    assert.equal(company.terminationReasons.total, 3);
+    assert.deepEqual(company.terminationReasons.reasons.map((item) => item.reason), ["Не устраивает ЗП", "Смена деятельности"]);
+  } finally { context.database.close(); await rm(context.directory, { recursive: true, force: true }); }
+});
+
+test("the assigned data scope applies to every role", async () => {
+  const context = await fixture();
+  try {
+    const restrictedHr = { userId: "restricted-hr", role: "HR", departmentCode: "A" };
+    assert.deepEqual(context.workforce.listDepartments(restrictedHr).map((item) => item.code), ["A"]);
+    assert.throws(() => context.workforce.getDashboard(restrictedHr, { scopeCode: "COMPANY", periodType: "MONTH", periodId: "2026-09" }), (error) => error.code === "ACCESS_DENIED");
+    assert.throws(() => context.workforce.getDashboard(restrictedHr, { scopeCode: "B", periodType: "MONTH", periodId: "2026-09" }), (error) => error.code === "ACCESS_DENIED");
+    assert.equal(context.workforce.getDashboard(restrictedHr, { scopeCode: "A", periodType: "MONTH", periodId: "2026-09" }).metrics.find((item) => item.code === "headcount").value, 50);
+
+    const companyDirector = { userId: "company-director", role: "DIRECTOR", departmentCode: "COMPANY" };
+    assert.deepEqual(context.workforce.listDepartments(companyDirector).map((item) => item.code), ["COMPANY", "A", "B"]);
+    assert.equal(context.workforce.getDashboard(companyDirector, { scopeCode: "B", periodType: "MONTH", periodId: "2026-09" }).metrics.find((item) => item.code === "headcount").value, 30);
+  } finally { context.database.close(); await rm(context.directory, { recursive: true, force: true }); }
+});
+
+test("a user can switch between several assigned departments but cannot open a third scope", async () => {
+  const context = await fixture();
+  try {
+    const requester = { userId: "multi-scope", role: "MANAGER", departmentCodes: ["A", "B"], departmentCode: "A" };
+    assert.deepEqual(context.workforce.listDepartments(requester).map((item) => item.code), ["A", "B"]);
+    assert.equal(context.workforce.getDashboard(requester, { scopeCode: "A", periodType: "MONTH", periodId: "2026-09" }).scopeCode, "A");
+    assert.equal(context.workforce.getDashboard(requester, { scopeCode: "B", periodType: "MONTH", periodId: "2026-09" }).scopeCode, "B");
+    assert.throws(() => context.workforce.getDashboard(requester, { scopeCode: "COMPANY", periodType: "MONTH", periodId: "2026-09" }), (error) => error.code === "ACCESS_DENIED");
   } finally { context.database.close(); await rm(context.directory, { recursive: true, force: true }); }
 });
 

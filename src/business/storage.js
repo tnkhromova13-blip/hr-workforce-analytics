@@ -108,6 +108,13 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `).run(fileId, versionId, storageKey, input.originalFilename, input.content.length, checksum, createdAt);
 
+      if ((input.departments || []).length) database.prepare("UPDATE departments SET active = 0 WHERE code <> 'COMPANY'").run();
+      const saveDepartment = database.prepare(`INSERT INTO departments (code, name, active)
+        VALUES (?, ?, 1) ON CONFLICT(code) DO UPDATE SET name = excluded.name, active = 1`);
+      for (const department of input.departments || []) {
+        saveDepartment.run(department.code, department.name);
+      }
+
       const insertMetric = database.prepare(`
         INSERT INTO metric_values (id, version_id, scope_code, metric_code, period_type, period_id, value, unit, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -116,11 +123,11 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
         insertMetric.run(randomUUID(), versionId, metric.scopeCode, metric.metricCode, metric.periodType, metric.periodId, metric.value, metric.unit, createdAt);
       }
       const insertVacancy = database.prepare(`
-        INSERT INTO vacancy_snapshots (id, version_id, vacancy_id, department_code, snapshot_month, opened_on, planned_close_on, actual_close_on, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO vacancy_snapshots (id, version_id, vacancy_id, title, department_code, snapshot_month, opened_on, planned_close_on, actual_close_on, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const vacancy of input.vacancies || []) {
-        insertVacancy.run(randomUUID(), versionId, vacancy.vacancyId, vacancy.departmentCode, vacancy.snapshotMonth, vacancy.openedOn, vacancy.plannedCloseOn, vacancy.actualCloseOn || null, vacancy.status, createdAt);
+        insertVacancy.run(randomUUID(), versionId, vacancy.vacancyId, vacancy.title || null, vacancy.departmentCode, vacancy.snapshotMonth, vacancy.openedOn, vacancy.plannedCloseOn, vacancy.actualCloseOn || null, vacancy.status, createdAt);
       }
       renameSync(temporaryPath, finalPath);
       finalCreated = true;
@@ -203,14 +210,104 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
   }
 
   function classifyMetrics(metrics) {
-    const lookup = database.prepare(`SELECT m.value, m.unit, v.upload_id, v.version_number FROM metric_values m JOIN upload_versions v ON v.id = m.version_id
-      WHERE m.scope_code = ? AND m.metric_code = ? AND m.period_type = ? AND m.period_id = ? ORDER BY v.created_at DESC, v.version_number DESC LIMIT 1`);
+    const lookup = database.prepare(`SELECT m.value, m.unit, v.upload_id, v.version_number FROM metric_values m
+      JOIN upload_versions v ON v.id = m.version_id JOIN uploads u ON u.id = v.upload_id
+      WHERE m.scope_code = ? AND m.metric_code = ? AND m.period_type = ? AND m.period_id = ? AND u.is_synthetic = 0
+      ORDER BY v.created_at DESC, v.version_number DESC LIMIT 1`);
     const details = metrics.map((metric) => {
       const current = lookup.get(metric.scopeCode, metric.metricCode, metric.periodType, metric.periodId);
       const state = !current ? "ADDED" : current.value === metric.value && current.unit === metric.unit ? "SKIPPED" : "UPDATED";
       return { ...metric, state, previousValue: current?.value ?? null, previousUploadId: current?.upload_id ?? null };
     });
     return { details, added: details.filter((item) => item.state === "ADDED").length, updated: details.filter((item) => item.state === "UPDATED").length, skipped: details.filter((item) => item.state === "SKIPPED").length };
+  }
+
+  function classifyVacancies(vacancies, snapshotMonths = []) {
+    const details = [];
+    let removed = 0;
+    let suggestedUploadId = null;
+    const months = [...new Set([...snapshotMonths, ...vacancies.map((item) => item.snapshotMonth)])];
+    for (const month of months) {
+      const latest = database.prepare(`SELECT s.version_id, v.upload_id FROM vacancy_snapshots s
+        JOIN upload_versions v ON v.id = s.version_id JOIN uploads u ON u.id = v.upload_id WHERE s.snapshot_month = ? AND u.is_synthetic = 0
+        ORDER BY v.created_at DESC, v.version_number DESC LIMIT 1`).get(month);
+      const existing = latest ? database.prepare(`SELECT vacancy_id, title, department_code, opened_on, planned_close_on, actual_close_on, status
+        FROM vacancy_snapshots WHERE version_id = ? AND snapshot_month = ?`).all(latest.version_id, month) : [];
+      const current = new Map(existing.map((item) => [item.vacancy_id, item]));
+      const incoming = vacancies.filter((item) => item.snapshotMonth === month);
+      const incomingKeys = new Set(incoming.map((item) => item.vacancyId));
+      for (const item of incoming) {
+        const previous = current.get(item.vacancyId);
+        const same = previous && (previous.title || null) === (item.title || null) && previous.department_code === item.departmentCode && previous.opened_on === item.openedOn
+          && previous.planned_close_on === item.plannedCloseOn && (previous.actual_close_on || null) === (item.actualCloseOn || null) && previous.status === item.status;
+        const state = !previous ? "ADDED" : same ? "SKIPPED" : "UPDATED";
+        details.push({ ...item, state, previousUploadId: previous ? latest.upload_id : null });
+        if (state === "UPDATED" && !suggestedUploadId) suggestedUploadId = latest.upload_id;
+      }
+      const removedForMonth = existing.filter((item) => !incomingKeys.has(item.vacancy_id)).length;
+      removed += removedForMonth;
+      if (removedForMonth && !suggestedUploadId) suggestedUploadId = latest.upload_id;
+    }
+    return {
+      details,
+      added: details.filter((item) => item.state === "ADDED").length,
+      updated: details.filter((item) => item.state === "UPDATED").length + removed,
+      skipped: details.filter((item) => item.state === "SKIPPED").length,
+      removed,
+      suggestedUploadId
+    };
+  }
+
+  function classifyTerminationReasons({ content, year, rowCount }) {
+    const checksum = sha256(content);
+    const identical = database.prepare("SELECT id, row_count FROM termination_reason_imports WHERE checksum_sha256 = ?").get(checksum);
+    if (identical) return { state: "SKIPPED", importId: identical.id, rowCount: identical.row_count, checksum };
+    const current = database.prepare("SELECT id, row_count FROM termination_reason_imports WHERE reporting_year = ? ORDER BY created_at DESC, id DESC LIMIT 1").get(String(year));
+    return current
+      ? { state: "UPDATED", importId: current.id, rowCount: Number(rowCount), previousRowCount: current.row_count, checksum }
+      : { state: "ADDED", importId: null, rowCount: Number(rowCount), checksum };
+  }
+
+  function importTerminationReasons({ filename, content, year, records, createdBy, replacesImportId = null, correctionReason = "" }) {
+    if (!Buffer.isBuffer(content) || content.length === 0) throw new BusinessStorageError("EMPTY_FILE", "Файл причин увольнений пуст");
+    if (content.length > maxFileBytes) throw new BusinessStorageError("FILE_TOO_LARGE", "Файл причин увольнений превышает допустимый размер", 413);
+    if (!Array.isArray(records) || !records.length) throw new BusinessStorageError("NO_DATA", "В файле нет причин увольнений");
+    const checksum = sha256(content);
+    const existing = database.prepare("SELECT id, row_count FROM termination_reason_imports WHERE checksum_sha256 = ?").get(checksum);
+    if (existing) {
+      logger?.info("termination_reasons_import_skipped", "Файл причин увольнений уже загружен", { importId: existing.id, rowCount: existing.row_count });
+      return { importId: existing.id, rowCount: existing.row_count, checksum, skipped: true };
+    }
+    const current = database.prepare("SELECT id FROM termination_reason_imports WHERE reporting_year = ? ORDER BY created_at DESC, id DESC LIMIT 1").get(String(year));
+    if (current && replacesImportId !== current.id) throw new BusinessStorageError("CORRECTION_REQUIRED", "Подтвердите замену данных причин увольнений за существующий год", 409);
+    if (current && !String(correctionReason).trim()) throw new BusinessStorageError("CORRECTION_REASON_REQUIRED", "Для замены укажите причину", 409);
+    const importId = randomUUID();
+    const createdAt = now().toISOString();
+    const insert = database.prepare(`INSERT INTO termination_reasons
+      (id, import_id, source_row, period_id, department_code, tenure_group, reason, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    database.exec("BEGIN IMMEDIATE");
+    try {
+      const departmentNames = new Map([
+        ["CENTRAL_WAREHOUSE", "ЦС"], ["REGIONAL_WAREHOUSES", "Региональные склады"],
+        ["SALES", "Продажи"], ["OFFICE", "Офис"]
+      ]);
+      const upsertDepartment = database.prepare("INSERT INTO departments (code, name, active) VALUES (?, ?, 1) ON CONFLICT(code) DO UPDATE SET name = excluded.name, active = 1");
+      for (const code of new Set(records.map((item) => item.departmentCode))) {
+        if (departmentNames.has(code)) upsertDepartment.run(code, departmentNames.get(code));
+      }
+      database.prepare(`INSERT INTO termination_reason_imports
+        (id, checksum_sha256, original_filename, reporting_year, row_count, created_by, created_at, replaces_import_id, correction_reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(importId, checksum, String(filename || "Причины увольнения.xlsx"), String(year), records.length, createdBy, createdAt, current?.id || null, current ? String(correctionReason).trim() : null);
+      for (const record of records) insert.run(randomUUID(), importId, record.sourceRow, record.periodId, record.departmentCode, record.tenureGroup, record.reason, createdAt);
+      database.exec("COMMIT");
+    } catch (error) {
+      database.exec("ROLLBACK");
+      logger?.error("termination_reasons_import_failed", "Не удалось сохранить причины увольнений", { importId, errorName: error.name, errorCode: error.code });
+      throw error;
+    }
+    logger?.info("termination_reasons_imported", "Причины увольнений сохранены", { importId, rowCount: records.length, reportingYear: String(year) });
+    return { importId, rowCount: records.length, checksum, skipped: false };
   }
 
   function ensureSyntheticSeed() {
@@ -250,7 +347,7 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
         isSynthetic: true,
         unverifiedFields,
         createdBy: "test-hr",
-        vacancies: [{ vacancyId: "SYN-001", departmentCode: "A", snapshotMonth: "2026-08", openedOn: "2026-08-01", plannedCloseOn: "2026-08-31", status: "synthetic-open" }]
+        vacancies: [{ vacancyId: "SYN-001", title: "Синтетическая вакансия", departmentCode: "A", snapshotMonth: "2026-08", openedOn: "2026-08-01", plannedCloseOn: "2026-08-31", status: "synthetic-open" }]
       });
     }
     if (!database.prepare("SELECT 1 FROM upload_versions WHERE id = ?").get("seed-cross-role-2026-v1")) {
@@ -275,7 +372,7 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
         sourceType: "vacancy_registry", originalFilename: "synthetic-vacancies-2026-09.json",
         content: Buffer.from(JSON.stringify({ synthetic: true, period: "2026-09", vacancy: "SYN-001", status: "closed" })),
         periods: ["2026-09"], isSynthetic: true, unverifiedFields, createdBy: "test-hr",
-        vacancies: [{ vacancyId: "SYN-001", departmentCode: "A", snapshotMonth: "2026-09", openedOn: "2026-08-01", plannedCloseOn: "2026-08-31", actualCloseOn: "2026-09-05", status: "synthetic-closed" }]
+        vacancies: [{ vacancyId: "SYN-001", title: "Синтетическая вакансия", departmentCode: "A", snapshotMonth: "2026-09", openedOn: "2026-08-01", plannedCloseOn: "2026-08-31", actualCloseOn: "2026-09-05", status: "synthetic-closed" }]
       });
     }
     if (!database.prepare("SELECT 1 FROM upload_versions WHERE id = ?").get("seed-manager-history-v1")) {
@@ -330,5 +427,5 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
       .run(now().toISOString());
   }
 
-  return { createUploadVersion, readOriginal, getSummary, verifyIntegrity, ensureSyntheticSeed, storagePath, getImportMapping, saveImportMapping, classifyMetrics };
+  return { createUploadVersion, readOriginal, getSummary, verifyIntegrity, ensureSyntheticSeed, storagePath, getImportMapping, saveImportMapping, classifyMetrics, classifyVacancies, classifyTerminationReasons, importTerminationReasons };
 }

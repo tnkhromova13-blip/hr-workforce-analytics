@@ -39,6 +39,9 @@ logs/
 *.log
 *.log.*
 coverage/
+load-results/
+load-accounts*.json
+load-fixture/
 Thumbs.db
 Desktop.ini
 .DS_Store

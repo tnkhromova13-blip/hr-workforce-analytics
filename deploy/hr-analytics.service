@@ -1,0 +1,22 @@
+[Unit]
+Description=HR workforce analytics
+After=network.target
+
+[Service]
+Type=simple
+User=hr-analytics
+Group=hr-analytics
+WorkingDirectory=/opt/hr-analytics/current
+EnvironmentFile=/etc/hr-analytics/hr-analytics.env
+ExecStart=/usr/bin/node src/server.js
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/hr-analytics /var/log/hr-analytics
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

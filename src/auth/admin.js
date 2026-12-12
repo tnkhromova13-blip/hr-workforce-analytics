@@ -17,6 +17,14 @@ function normalize(value) {
   return value.trim().toLowerCase();
 }
 
+function normalizeDepartmentCodes(input) {
+  const supplied = Array.isArray(input.departmentCodes)
+    ? input.departmentCodes
+    : [input.departmentCodes || input.departmentCode];
+  const codes = [...new Set(supplied.map((value) => String(value || "").trim()).filter(Boolean))].sort();
+  return codes.includes("COMPANY") ? ["COMPANY"] : codes;
+}
+
 function temporaryPassword() {
   const letters = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
   const digits = "23456789";
@@ -37,11 +45,29 @@ export function createAdminService(database, { now = () => new Date() } = {}) {
     for (const field of required) if (!input[field]?.trim()) throw new AdminError("REQUIRED", "Заполните обязательное поле", field);
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(input.email.trim())) throw new AdminError("INVALID_EMAIL", "Укажите корректную рабочую почту", "email");
     if (!ROLES.has(input.role)) throw new AdminError("INVALID_ROLE", "Выберите допустимую роль", "role");
-    if (input.role === "MANAGER" && !input.departmentCode?.trim()) throw new AdminError("DEPARTMENT_REQUIRED", "Выберите подразделение руководителя", "departmentCode");
+    const departmentCodes = normalizeDepartmentCodes(input);
+    if (!departmentCodes.length) throw new AdminError("DEPARTMENT_REQUIRED", "Выберите хотя бы одно подразделение", "departmentCodes");
+    if (departmentCodes.some((code) => !/^[A-ZА-ЯЁ0-9_-]+$/u.test(code))) throw new AdminError("INVALID_DEPARTMENT", "Выбран недопустимый доступ к данным", "departmentCodes");
     const loginConflict = database.prepare("SELECT id FROM users WHERE login_normalized = ? AND id != COALESCE(?, '')").get(normalize(input.login), existingId);
     if (loginConflict) throw new AdminError("LOGIN_CONFLICT", "Этот логин уже используется, включая архив", "login", 409);
     const emailConflict = database.prepare("SELECT id FROM users WHERE lower(trim(email)) = ? AND status = 'ACTIVE' AND id != COALESCE(?, '')").get(normalize(input.email), existingId);
     if (emailConflict) throw new AdminError("EMAIL_CONFLICT", "Эта почта уже используется активной записью", "email", 409);
+    return departmentCodes;
+  }
+
+  function departmentCodesForUser(userId, fallback = null) {
+    const codes = database.prepare("SELECT department_code FROM user_departments WHERE user_id = ? ORDER BY department_code").all(userId).map((row) => row.department_code);
+    return codes.length ? codes : (fallback ? [fallback] : []);
+  }
+
+  function withDepartments(user) {
+    return user ? { ...user, department_codes: departmentCodesForUser(user.id, user.department_code) } : null;
+  }
+
+  function replaceDepartments(userId, departmentCodes) {
+    database.prepare("DELETE FROM user_departments WHERE user_id = ?").run(userId);
+    const insert = database.prepare("INSERT INTO user_departments (user_id, department_code) VALUES (?, ?)");
+    for (const code of departmentCodes) insert.run(userId, code);
   }
 
   function issuePassword(userId) {
@@ -59,43 +85,56 @@ export function createAdminService(database, { now = () => new Date() } = {}) {
     const clauses = [];
     const params = [];
     if (search.trim()) {
-      clauses.push("(lower(first_name || ' ' || last_name) LIKE ? OR lower(email) LIKE ? OR login_normalized LIKE ?)");
+      clauses.push("(lower(u.first_name || ' ' || u.last_name) LIKE ? OR lower(u.email) LIKE ? OR u.login_normalized LIKE ?)");
       const pattern = `%${normalize(search)}%`;
       params.push(pattern, pattern, pattern);
     }
-    if (status) { clauses.push("status = ?"); params.push(status); }
-    if (role) { clauses.push("role = ?"); params.push(role); }
-    if (department) { clauses.push("department_code = ?"); params.push(department); }
+    if (status) { clauses.push("u.status = ?"); params.push(status); }
+    if (role) { clauses.push("u.role = ?"); params.push(role); }
+    if (department) { clauses.push("EXISTS (SELECT 1 FROM user_departments ud WHERE ud.user_id = u.id AND ud.department_code = ?)"); params.push(department); }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-    return database.prepare(`SELECT id, login, first_name, last_name, email, role, department_code, status, last_login_at, must_change_password, temporary_password_expires_at FROM users ${where} ORDER BY status, last_name, first_name`).all(...params);
+    return database.prepare(`SELECT u.id, u.login, u.first_name, u.last_name, u.email, u.role, u.department_code, u.status, u.last_login_at, u.must_change_password, u.temporary_password_expires_at FROM users u ${where} ORDER BY u.status, u.last_name, u.first_name`).all(...params).map(withDepartments);
   }
 
   function getUser(id) {
-    return database.prepare("SELECT id, login, first_name, last_name, email, role, department_code, status, last_login_at, must_change_password, temporary_password_expires_at FROM users WHERE id = ?").get(id) || null;
+    return withDepartments(database.prepare("SELECT id, login, first_name, last_name, email, role, department_code, status, last_login_at, must_change_password, temporary_password_expires_at FROM users WHERE id = ?").get(id) || null);
   }
 
   function createUser(actorId, input) {
-    validateUser(input);
+    const departmentCodes = validateUser(input);
     const id = randomUUID();
     const currentTime = now().toISOString();
-    database.prepare(`INSERT INTO users (id, login, login_normalized, first_name, last_name, email, role, department_code, status,
-      must_change_password, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?)`)
-      .run(id, input.login.trim(), normalize(input.login), input.firstName.trim(), input.lastName.trim(), input.email.trim(), input.role, input.role === "MANAGER" ? input.departmentCode.trim() : null, currentTime, currentTime);
-    const password = issuePassword(id);
-    audit(actorId, "USER_CREATED", id, { role: input.role, departmentCode: input.departmentCode || null });
+    const primaryDepartment = departmentCodes[0];
+    database.exec("BEGIN IMMEDIATE");
+    let password;
+    try {
+      database.prepare(`INSERT INTO users (id, login, login_normalized, first_name, last_name, email, role, department_code, status,
+        must_change_password, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?)`)
+        .run(id, input.login.trim(), normalize(input.login), input.firstName.trim(), input.lastName.trim(), input.email.trim(), input.role, primaryDepartment, currentTime, currentTime);
+      replaceDepartments(id, departmentCodes);
+      password = issuePassword(id);
+      audit(actorId, "USER_CREATED", id, { role: input.role, departmentCodes });
+      database.exec("COMMIT");
+    } catch (error) { database.exec("ROLLBACK"); throw error; }
     return { user: getUser(id), temporaryPassword: password };
   }
 
   function updateUser(actorId, id, input) {
     const current = getUser(id);
     if (!current) throw new AdminError("NOT_FOUND", "Пользователь не найден", null, 404);
-    validateUser(input, id);
+    const departmentCodes = validateUser(input, id);
     if (current.role === "HR" && input.role !== "HR") ensureAnotherActiveHr(id);
-    database.prepare(`UPDATE users SET login = ?, login_normalized = ?, first_name = ?, last_name = ?, email = ?, role = ?, department_code = ?, updated_at = ? WHERE id = ?`)
-      .run(input.login.trim(), normalize(input.login), input.firstName.trim(), input.lastName.trim(), input.email.trim(), input.role, input.role === "MANAGER" ? input.departmentCode.trim() : null, now().toISOString(), id);
-    const rightsChanged = current.login !== input.login.trim() || current.role !== input.role || current.department_code !== (input.role === "MANAGER" ? input.departmentCode.trim() : null);
-    if (rightsChanged) database.prepare("DELETE FROM sessions WHERE user_id = ?").run(id);
-    audit(actorId, "USER_UPDATED", id, { rightsChanged });
+    const currentCodes = current.department_codes || [];
+    const rightsChanged = current.login !== input.login.trim() || current.role !== input.role || currentCodes.join("|") !== departmentCodes.join("|");
+    database.exec("BEGIN IMMEDIATE");
+    try {
+      database.prepare(`UPDATE users SET login = ?, login_normalized = ?, first_name = ?, last_name = ?, email = ?, role = ?, department_code = ?, updated_at = ? WHERE id = ?`)
+        .run(input.login.trim(), normalize(input.login), input.firstName.trim(), input.lastName.trim(), input.email.trim(), input.role, departmentCodes[0], now().toISOString(), id);
+      replaceDepartments(id, departmentCodes);
+      if (rightsChanged) database.prepare("DELETE FROM sessions WHERE user_id = ?").run(id);
+      audit(actorId, "USER_UPDATED", id, { rightsChanged, departmentCodes });
+      database.exec("COMMIT");
+    } catch (error) { database.exec("ROLLBACK"); throw error; }
     return getUser(id);
   }
 
@@ -125,7 +164,7 @@ export function createAdminService(database, { now = () => new Date() } = {}) {
     if (!user) throw new AdminError("NOT_FOUND", "Пользователь не найден", null, 404);
     const emailConflict = database.prepare("SELECT id FROM users WHERE lower(trim(email)) = lower(trim(?)) AND status = 'ACTIVE' AND id != ?").get(user.email, id);
     if (emailConflict) throw new AdminError("EMAIL_CONFLICT", "Почта уже используется активной записью", "email", 409);
-    if (user.role === "MANAGER" && !user.department_code) throw new AdminError("DEPARTMENT_REQUIRED", "Сначала назначьте подразделение", "departmentCode", 409);
+    if (!user.department_codes.length) throw new AdminError("DEPARTMENT_REQUIRED", "Сначала назначьте подразделение", "departmentCodes", 409);
     database.prepare("UPDATE users SET status = 'ACTIVE', updated_at = ? WHERE id = ?").run(now().toISOString(), id);
     const password = issuePassword(id);
     audit(actorId, "USER_RESTORED", id);

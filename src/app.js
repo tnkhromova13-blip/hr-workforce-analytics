@@ -1,9 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
-import { dashboardPage, errorPage, homePath, importMappingPage, importPreviewPage, loginPage, passwordPage, planningPage, recoveryPage, storagePage, userFormPage, usersPage, workspacePage } from "./auth/views.js";
+import { brandingPage, dashboardPage, errorPage, homePath, importMappingPage, importPreviewPage, importQueuePage, loginPage, passwordPage, recoveryPage, storagePage, userFormPage, usersPage, workspacePage } from "./auth/views.js";
 import { createMovementTemplate } from "./import/xlsx.js";
+import { readBackupFreshness } from "./ops/backup.js";
 
 const publicAssets = new Map([
   ["/app.css", ["text/css; charset=utf-8", readFileSync(fileURLToPath(new URL("./public/styles.css", import.meta.url)), "utf8")]],
@@ -18,10 +19,39 @@ function securityHeaders(requestId) {
     "cache-control": "no-store",
     "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
     "referrer-policy": "no-referrer",
+    "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+    "cross-origin-opener-policy": "same-origin",
+    "cross-origin-resource-policy": "same-origin",
+    "strict-transport-security": "max-age=31536000; includeSubDomains",
     "x-content-type-options": "nosniff",
     "x-frame-options": "DENY",
     "x-request-id": requestId
   };
+}
+
+function createWindowLimiter(limit, windowSeconds, now = () => Date.now()) {
+  const entries = new Map();
+  const windowMs = windowSeconds * 1000;
+  function current(source) {
+    const timestamp = now();
+    const entry = entries.get(source);
+    if (!entry || timestamp - entry.startedAt >= windowMs) {
+      const fresh = { startedAt: timestamp, count: 0 };
+      entries.set(source, fresh);
+      return fresh;
+    }
+    return entry;
+  }
+  return {
+    blocked(source) { return current(source).count >= limit; },
+    record(source) { const entry = current(source); entry.count += 1; return entry.count; }
+  };
+}
+
+function requestSource(request, trustProxy) {
+  const forwarded = trustProxy ? request.headers["x-forwarded-for"]?.toString().split(",")[0]?.trim() : "";
+  const address = forwarded || request.socket.remoteAddress || "unknown";
+  return createHash("sha256").update(address).digest("hex").slice(0, 20);
 }
 
 function send(response, statusCode, contentType, body, requestId, method = "GET", extraHeaders = {}) {
@@ -115,27 +145,31 @@ function validateLoginForm(form) {
 function sectionFor(path) {
   return {
     "/dashboard": ["Дашборд персонала", "Опубликованные показатели и реестр вакансий"],
-    "/planning": ["Планирование персонала", "Планы и состояния подтверждения"],
     "/uploads": ["Загрузка данных", "Импорт Excel и история версий"],
-    "/users": ["Пользователи", "Управление учётными записями и доступом"]
+    "/users": ["Пользователи", "Управление учётными записями и доступом"],
+    "/branding": ["Логотип", "Оформление сервиса"]
   }[path];
 }
 
 function isAllowed(session, path, url) {
-  if (new Set(["/users", "/uploads"]).has(path) && session.role !== "HR") return false;
-  if (session.role === "MANAGER") {
+  if (new Set(["/users", "/uploads", "/branding"]).has(path) && session.role !== "HR") return false;
+  const departmentCodes = session.department_codes?.length ? session.department_codes : [session.department_code || "COMPANY"];
+  if (path === "/dashboard" && !departmentCodes.includes("COMPANY")) {
     const requestedDepartment = url.searchParams.get("department");
-    if (requestedDepartment && requestedDepartment !== session.department_code) return false;
+    if (requestedDepartment && !departmentCodes.includes(requestedDepartment)) return false;
   }
   return true;
 }
 
-export function createApp({ config, logger, auth, admin, businessStorage, importer, workforce, startedAt = new Date() }) {
+export function createApp({ config, logger, auth, admin, businessStorage, importer, workforce, branding = { getLogo: () => ({ content: Buffer.from(""), contentType: "image/svg+xml", custom: false }) }, startedAt = new Date() }) {
   const readyPage = readyTemplate
     .replaceAll("{{APP_NAME}}", config.appName)
     .replaceAll("{{APP_ENV}}", config.appEnv);
   const secureCookie = config.appEnv === "production";
   const secretFlashes = new Map();
+  const rateLimitWindowSeconds = config.rateLimitWindowSeconds || 60;
+  const loginSourceLimiter = createWindowLimiter(config.loginSourceLimit || 30, rateLimitWindowSeconds);
+  const recoverySourceLimiter = createWindowLimiter(config.recoverySourceLimit || 10, rateLimitWindowSeconds);
 
   return createServer((request, response) => {
     void handleRequest(request, response).catch((error) => {
@@ -171,6 +205,12 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
     const method = request.method || "GET";
     const url = new URL(request.url || "/", "http://localhost");
     const path = url.pathname;
+    const sourceHash = requestSource(request, config.trustProxy);
+    if (method === "POST" && config.appEnv === "production" && request.headers.origin !== config.publicOrigin) {
+      logger.warning("origin_denied", "Отклонён запрос с недоверенным источником", { requestId, path, sourceHash });
+      send(response, 403, "text/html; charset=utf-8", errorPage({ appName: config.appName, statusCode: 403, title: "Действие отклонено", message: "Обновите страницу сервиса и повторите действие", requestId }), requestId);
+      return;
+    }
     const cookies = parseCookies(request.headers.cookie);
     const sessionToken = cookies.session;
     const session = auth.getSession(sessionToken);
@@ -187,6 +227,11 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
       send(response, 200, contentType, body, requestId, method);
       return;
     }
+    if (new Set(["GET", "HEAD"]).has(method) && path === "/brand-logo") {
+      const currentLogo = branding.getLogo();
+      send(response, 200, currentLogo.contentType, currentLogo.content, requestId, method, { "cache-control": "no-cache" });
+      return;
+    }
     if (method === "GET" && path === "/favicon.ico") {
       response.writeHead(204, securityHeaders(requestId));
       response.end();
@@ -197,6 +242,14 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
       return;
     }
     if (new Set(["GET", "HEAD"]).has(method) && path === "/health/ready") {
+      if (config.backupStatusPath) {
+        const freshness = await readBackupFreshness({ statusPath: config.backupStatusPath, maxAgeHours: config.backupMaxAgeHours });
+        if (!freshness.ready) {
+          logger.warning("backup_stale", "Последняя успешная резервная копия отсутствует или устарела", { requestId, errorCode: freshness.errorCode, ageMs: freshness.ageMs });
+          sendJson(response, 503, { status: "not_ready", service: config.appName, reason: "backup_stale", requestId }, requestId, method);
+          return;
+        }
+      }
       sendJson(response, 200, { status: "ready", service: config.appName, environment: config.appEnv, startedAt: startedAt.toISOString() }, requestId, method);
       return;
     }
@@ -218,12 +271,23 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
       send(response, 200, "text/html; charset=utf-8", recoveryPage({ appName: config.appName, sent: url.searchParams.get("sent") === "1" }), requestId, method); return;
     }
     if (method === "POST" && path === "/forgot-password") {
+      if (recoverySourceLimiter.blocked(sourceHash)) {
+        logger.warning("recovery_rate_limited", "Ограничена частота запросов восстановления", { requestId, sourceHash });
+        send(response, 429, "text/html; charset=utf-8", recoveryPage({ appName: config.appName, sent: true }), requestId, method, { "retry-after": String(rateLimitWindowSeconds) });
+        return;
+      }
+      recoverySourceLimiter.record(sourceHash);
       const form = await readForm(request); admin.requestRecovery(form.get("identifier") || "");
       logger.info("recovery_requested", "Запрос восстановления принят", { requestId });
       redirect(response, "/forgot-password?sent=1", requestId); return;
     }
 
     if (method === "POST" && path === "/login") {
+      if (loginSourceLimiter.blocked(sourceHash)) {
+        logger.warning("login_source_rate_limited", "Ограничена частота неудачных входов источника", { requestId, sourceHash });
+        send(response, 429, "text/html; charset=utf-8", loginPage({ appName: config.appName, message: "Слишком много неудачных попыток. Повторите через минуту" }), requestId, method, { "retry-after": String(rateLimitWindowSeconds) });
+        return;
+      }
       const form = await readForm(request);
       const input = validateLoginForm(form);
       if (Object.keys(input.errors).length > 0) {
@@ -231,6 +295,7 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
         return;
       }
       const result = auth.login(input.login, input.password);
+      if (result.status !== "success") loginSourceLimiter.record(sourceHash);
       if (result.status === "success") {
         logger.info("login_succeeded", "Успешный вход", { requestId, userId: result.user.id, role: result.user.role });
         redirect(response, result.user.must_change_password ? "/change-password" : homePath(result.user), requestId, sessionCookie(result.session.token, secureCookie));
@@ -319,28 +384,25 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
       return;
     }
 
-    const requester = { userId: session.user_id, role: session.role, departmentCode: session.department_code };
+    const requester = { userId: session.user_id, role: session.role, departmentCode: session.department_code, departmentCodes: session.department_codes };
     if (new Set(["GET", "HEAD"]).has(method) && path === "/dashboard") {
       const departments = workforce.listDepartments(requester);
-      const scopeCode = url.searchParams.get("department") || (session.role === "MANAGER" ? session.department_code : "COMPANY");
+      const unrestricted = session.department_codes?.includes("COMPANY") || (!session.department_codes?.length && (!session.department_code || session.department_code === "COMPANY"));
+      const scopeCode = url.searchParams.get("department") || (unrestricted ? "COMPANY" : session.department_codes?.[0] || session.department_code);
       try {
-        const periodType = url.searchParams.get("periodType") || "MONTH";
-        const periodId = url.searchParams.get("period") || workforce.getLatestPeriod(requester, { scopeCode, periodType });
+        const selectedMonth = url.searchParams.get("month");
+        const selectedYear = url.searchParams.get("year");
+        const periodType = selectedMonth || selectedYear ? "MONTH" : url.searchParams.get("periodType") || "MONTH";
+        const selectedPeriod = /^\d{4}$/u.test(selectedYear || "") && /^(0[1-9]|1[0-2])$/u.test(selectedMonth || "") ? `${selectedYear}-${selectedMonth}` : "";
+        const periodId = selectedPeriod || url.searchParams.get("period") || workforce.getLatestPeriod(requester, { scopeCode, periodType });
         const dashboard = workforce.getDashboard(requester, { scopeCode, periodType, periodId, compareId: url.searchParams.get("compare") || "" });
-        const directorOverview = session.role === "DIRECTOR" ? workforce.getDirectorOverview(requester, { periodType, periodId, compareId: url.searchParams.get("compare") || "" }) : null;
+        const directorOverview = session.role === "DIRECTOR" && unrestricted ? workforce.getDirectorOverview(requester, { periodType, periodId, compareId: url.searchParams.get("compare") || "" }) : null;
         send(response, 200, "text/html; charset=utf-8", dashboardPage({ appName: config.appName, session, dashboard, departments, directorOverview, flash: url.searchParams.get("passwordChanged") === "1" ? "Пароль успешно изменён" : "" }), requestId, method);
       } catch (error) {
         logger.warning("dashboard_rejected", "Запрос дашборда отклонён", { requestId, userId: session.user_id, code: error.code });
         const denied = error.statusCode === 403;
         send(response, error.statusCode || 422, "text/html; charset=utf-8", errorPage({ appName: config.appName, statusCode: error.statusCode || 422, title: denied ? "Нет доступа" : "Не удалось показать данные", message: error.message, requestId, signedIn: true, actionHref: denied ? "/" : `${url.pathname}${url.search}`, actionLabel: denied ? "Вернуться в доступный раздел" : "Повторить" }), requestId, method);
       }
-      return;
-    }
-
-    const nextMonth = () => { const date = new Date(); date.setUTCDate(1); date.setUTCMonth(date.getUTCMonth() + 1); return date.toISOString().slice(0, 7); };
-    if (new Set(["GET", "HEAD"]).has(method) && path === "/planning") {
-      const plans = workforce.listPlans(requester);
-      send(response, 200, "text/html; charset=utf-8", planningPage({ appName: config.appName, session, plans, nextMonth: nextMonth(), flash: url.searchParams.get("message") || "", error: url.searchParams.get("error") || "" }), requestId, method);
       return;
     }
 
@@ -351,22 +413,27 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
       return false;
     };
     const csrfForm = async () => { const form = await readForm(request); if (!auth.isCsrfValid(session, form.get("csrf"))) { const error = new Error("Обновите страницу и повторите действие"); error.statusCode = 403; throw error; } return form; };
-
-    if (method === "POST" && path === "/planning/save") {
-      const form = await csrfForm();
-      try { workforce.savePlan(requester, { departmentCode: form.get("departmentCode"), month: form.get("month"), plannedHeadcount: form.get("plannedHeadcount"), expectedVersion: form.get("expectedVersion") }); redirect(response, `/planning?message=${encodeURIComponent("План сохранён и ожидает подтверждения")}`, requestId); }
-      catch (error) {
-        logger.warning("plan_action_rejected", "Сохранение плана отклонено", { requestId, userId: session.user_id, code: error.code });
-        const plans = workforce.listPlans(requester);
-        send(response, error.statusCode || 422, "text/html; charset=utf-8", planningPage({ appName: config.appName, session, plans, nextMonth: nextMonth(), error: error.message, draft: Object.fromEntries(form) }), requestId);
+    const adminDepartments = () => workforce.listDepartments({ userId: session.user_id, role: "HR", departmentCode: "COMPANY", departmentCodes: ["COMPANY"] });
+    const userInput = (form) => {
+      const departmentCodes = form.getAll("departmentCodes").map((value) => String(value).trim()).filter(Boolean);
+      const allowedCodes = new Set(adminDepartments().map((department) => department.code));
+      if (departmentCodes.some((code) => !allowedCodes.has(code))) {
+        const error = new Error("Выбран недопустимый доступ к данным"); error.code = "INVALID_DEPARTMENT"; error.field = "departmentCodes"; error.statusCode = 422; throw error;
       }
-      return;
+      return { ...Object.fromEntries(form), departmentCodes };
+    };
+    const userDraft = (form, id = null) => ({ id, first_name: form.get("firstName"), last_name: form.get("lastName"), email: form.get("email"), login: form.get("login"), role: form.get("role"), department_codes: form.getAll("departmentCodes") });
+
+    if (new Set(["GET", "HEAD"]).has(method) && path === "/branding") {
+      if (!requireHr()) return;
+      send(response, 200, "text/html; charset=utf-8", brandingPage({ appName: config.appName, session, custom: branding.getLogo().custom, flash: url.searchParams.get("message") || "", error: url.searchParams.get("error") || "" }), requestId, method); return;
     }
-    const confirmMatch = path.match(/^\/planning\/([^/]+)\/confirm$/u);
-    if (method === "POST" && confirmMatch) {
-      const form = await csrfForm();
-      try { workforce.confirmPlan(requester, { planId: decodeURIComponent(confirmMatch[1]), expectedVersion: form.get("expectedVersion") }); redirect(response, `/planning?message=${encodeURIComponent("План подтверждён")}`, requestId); }
-      catch (error) { logger.warning("plan_action_rejected", "Подтверждение плана отклонено", { requestId, userId: session.user_id, code: error.code }); redirect(response, `/planning?error=${encodeURIComponent(error.message)}`, requestId); }
+    if (method === "POST" && path === "/branding/logo") {
+      if (!requireHr()) return;
+      const multipart = await readMultipart(request);
+      if (!auth.isCsrfValid(session, multipart.fields.csrf)) { send(response, 403, "text/html; charset=utf-8", errorPage({ appName: config.appName, statusCode: 403, title: "Действие отклонено", message: "Обновите страницу и повторите загрузку", requestId, signedIn: true }), requestId); return; }
+      try { branding.saveLogo({ content: multipart.file?.content, filename: multipart.file?.filename }); redirect(response, `/branding?message=${encodeURIComponent("Логотип сохранён")}`, requestId); }
+      catch (error) { logger.warning("branding_logo_rejected", "Логотип отклонён", { requestId, userId: session.user_id, reason: error.message }); redirect(response, `/branding?error=${encodeURIComponent(error.message)}`, requestId); }
       return;
     }
 
@@ -376,17 +443,17 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
       send(response, 200, "text/html; charset=utf-8", usersPage({ appName: config.appName, session, users: admin.listUsers(Object.fromEntries(url.searchParams)), notifications: admin.getNotifications(), audit: admin.getAudit(), idleMinutes: admin.getIdleMinutes(), flash: url.searchParams.get("message") || "", error: url.searchParams.get("error") || "", temporaryPassword }), requestId, method); return;
     }
     if (new Set(["GET", "HEAD"]).has(method) && path === "/users/new") {
-      if (!requireHr()) return; send(response, 200, "text/html; charset=utf-8", userFormPage({ appName: config.appName, session }), requestId, method); return;
+      if (!requireHr()) return; send(response, 200, "text/html; charset=utf-8", userFormPage({ appName: config.appName, session, departments: adminDepartments() }), requestId, method); return;
     }
     if (method === "POST" && path === "/users/new") {
       if (!requireHr()) return; const form = await csrfForm();
-      try { const result = admin.createUser(session.user_id, Object.fromEntries(form)); const flashToken = randomUUID(); secretFlashes.set(flashToken, result.temporaryPassword); logger.info("admin_user_created", "Пользователь создан", { requestId, actorId: session.user_id, targetId: result.user.id }); redirect(response, `/users?message=${encodeURIComponent("Пользователь создан")}&flash=${flashToken}`, requestId); }
-      catch (error) { logger.warning("admin_action_rejected", "Создание пользователя отклонено", { requestId, code: error.code }); send(response, error.statusCode || 422, "text/html; charset=utf-8", userFormPage({ appName: config.appName, session, user: { first_name: form.get("firstName"), last_name: form.get("lastName"), email: form.get("email"), login: form.get("login"), role: form.get("role"), department_code: form.get("departmentCode") }, errors: error.field ? { [error.field]: error.message } : {}, message: error.field ? "" : error.message }), requestId); } return;
+      try { const result = admin.createUser(session.user_id, userInput(form)); const flashToken = randomUUID(); secretFlashes.set(flashToken, result.temporaryPassword); logger.info("admin_user_created", "Пользователь создан", { requestId, actorId: session.user_id, targetId: result.user.id }); redirect(response, `/users?message=${encodeURIComponent("Пользователь создан")}&flash=${flashToken}`, requestId); }
+      catch (error) { logger.warning("admin_action_rejected", "Создание пользователя отклонено", { requestId, code: error.code }); send(response, error.statusCode || 422, "text/html; charset=utf-8", userFormPage({ appName: config.appName, session, departments: adminDepartments(), user: userDraft(form), errors: error.field ? { [error.field]: error.message } : {}, message: error.field ? "" : error.message }), requestId); } return;
     }
     if (method === "POST" && path === "/users/settings") { if (!requireHr()) return; const form = await csrfForm(); try { admin.updateIdleMinutes(session.user_id, Number(form.get("idleMinutes"))); logger.info("admin_setting_updated", "Настройка сеанса изменена", { requestId, actorId: session.user_id }); redirect(response, `/users?message=${encodeURIComponent("Настройка сеанса сохранена")}`, requestId); } catch (error) { logger.warning("admin_action_rejected", "Настройка сеанса отклонена", { requestId, code: error.code }); redirect(response, `/users?error=${encodeURIComponent(error.message)}`, requestId); } return; }
     const userEdit = path.match(/^\/users\/([^/]+)$/u);
-    if (new Set(["GET", "HEAD"]).has(method) && userEdit) { if (!requireHr()) return; const user = admin.getUser(decodeURIComponent(userEdit[1])); if (!user) { send(response, 404, "text/html; charset=utf-8", errorPage({ appName: config.appName, statusCode: 404, title: "Пользователь не найден", message: "Запись отсутствует", requestId, signedIn: true }), requestId, method); return; } send(response, 200, "text/html; charset=utf-8", userFormPage({ appName: config.appName, session, user }), requestId, method); return; }
-    if (method === "POST" && userEdit) { if (!requireHr()) return; const form = await csrfForm(); try { admin.updateUser(session.user_id, decodeURIComponent(userEdit[1]), Object.fromEntries(form)); logger.info("admin_user_updated", "Пользователь изменён", { requestId, actorId: session.user_id, targetId: userEdit[1] }); redirect(response, `/users?message=${encodeURIComponent("Изменения сохранены")}`, requestId); } catch (error) { logger.warning("admin_action_rejected", "Изменение пользователя отклонено", { requestId, code: error.code }); send(response, error.statusCode || 422, "text/html; charset=utf-8", userFormPage({ appName: config.appName, session, user: { id: decodeURIComponent(userEdit[1]), first_name: form.get("firstName"), last_name: form.get("lastName"), email: form.get("email"), login: form.get("login"), role: form.get("role"), department_code: form.get("departmentCode") }, errors: error.field ? { [error.field]: error.message } : {}, message: error.field ? "" : error.message }), requestId); } return; }
+    if (new Set(["GET", "HEAD"]).has(method) && userEdit) { if (!requireHr()) return; const user = admin.getUser(decodeURIComponent(userEdit[1])); if (!user) { send(response, 404, "text/html; charset=utf-8", errorPage({ appName: config.appName, statusCode: 404, title: "Пользователь не найден", message: "Запись отсутствует", requestId, signedIn: true }), requestId, method); return; } send(response, 200, "text/html; charset=utf-8", userFormPage({ appName: config.appName, session, user, departments: adminDepartments() }), requestId, method); return; }
+    if (method === "POST" && userEdit) { if (!requireHr()) return; const form = await csrfForm(); try { admin.updateUser(session.user_id, decodeURIComponent(userEdit[1]), userInput(form)); logger.info("admin_user_updated", "Пользователь изменён", { requestId, actorId: session.user_id, targetId: userEdit[1] }); redirect(response, `/users?message=${encodeURIComponent("Изменения сохранены")}`, requestId); } catch (error) { logger.warning("admin_action_rejected", "Изменение пользователя отклонено", { requestId, code: error.code }); send(response, error.statusCode || 422, "text/html; charset=utf-8", userFormPage({ appName: config.appName, session, departments: adminDepartments(), user: userDraft(form, decodeURIComponent(userEdit[1])), errors: error.field ? { [error.field]: error.message } : {}, message: error.field ? "" : error.message }), requestId); } return; }
     const userAction = path.match(/^\/users\/([^/]+)\/(archive|restore|reset)$/u);
     if (method === "POST" && userAction) { if (!requireHr()) return; await csrfForm(); try { const id = decodeURIComponent(userAction[1]); const result = userAction[2] === "archive" ? admin.archiveUser(session.user_id, id) : userAction[2] === "restore" ? admin.restoreUser(session.user_id, id) : admin.resetPassword(session.user_id, id); const temporaryPassword = result?.temporaryPassword || ""; const flashToken = temporaryPassword ? randomUUID() : ""; if (flashToken) secretFlashes.set(flashToken, temporaryPassword); logger.info("admin_user_action", "Административное действие выполнено", { requestId, actorId: session.user_id, targetId: id, action: userAction[2] }); redirect(response, `/users?message=${encodeURIComponent("Действие выполнено")}${flashToken ? `&flash=${flashToken}` : ""}`, requestId); } catch (error) { logger.warning("admin_action_rejected", "Административное действие отклонено", { requestId, code: error.code }); redirect(response, `/users?error=${encodeURIComponent(error.message)}`, requestId); } return; }
 
@@ -394,11 +461,25 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
     if (method === "POST" && path === "/uploads/preview") {
       if (!requireHr()) return; const multipart = await readMultipart(request);
       if (!auth.isCsrfValid(session, multipart.fields.csrf)) { send(response, 403, "text/html; charset=utf-8", errorPage({ appName: config.appName, statusCode: 403, title: "Действие отклонено", message: "Обновите страницу и повторите проверку", requestId, signedIn: true }), requestId); return; }
-      try { const draft = importer.inspect({ content: multipart.file?.content, filename: multipart.file?.filename || "", period: multipart.fields.period || "", userId: session.user_id }); send(response, 200, "text/html; charset=utf-8", importMappingPage({ appName: config.appName, session, draft }), requestId); }
+      try { const job = importer.enqueueInspect({ content: multipart.file?.content, filename: multipart.file?.filename || "", period: multipart.fields.period || "", userId: session.user_id }); redirect(response, `/uploads/jobs/${encodeURIComponent(job.id)}`, requestId); }
       catch (error) { logger.warning("import_preview_rejected", "Предпросмотр импорта отклонён", { requestId, code: error.code }); send(response, error.statusCode || 422, "text/html; charset=utf-8", importPreviewPage({ appName: config.appName, session, error: error.message, rowErrors: error.details?.rowErrors || [] }), requestId); } return;
     }
+    const importJobMatch = path.match(/^\/uploads\/jobs\/([^/]+)$/u);
+    if (new Set(["GET", "HEAD"]).has(method) && importJobMatch) {
+      if (!requireHr()) return;
+      try {
+        const job = importer.getJob(decodeURIComponent(importJobMatch[1]), session.user_id);
+        if (job.status === "READY" && new Set(["dashboard", "termination"]).has(job.result?.kind)) send(response, 200, "text/html; charset=utf-8", importPreviewPage({ appName: config.appName, session, preview: job.result.preview }), requestId, method);
+        else if (job.status === "READY") send(response, 200, "text/html; charset=utf-8", importMappingPage({ appName: config.appName, session, draft: job.result.draft }), requestId, method);
+        else if (job.status === "ERROR") send(response, job.error.statusCode || 422, "text/html; charset=utf-8", importPreviewPage({ appName: config.appName, session, error: job.error.message }), requestId, method);
+        else send(response, 200, "text/html; charset=utf-8", importQueuePage({ appName: config.appName, session, job }), requestId, method, { refresh: `1; url=/uploads/jobs/${encodeURIComponent(job.id)}` });
+      } catch (error) {
+        send(response, error.statusCode || 404, "text/html; charset=utf-8", errorPage({ appName: config.appName, statusCode: error.statusCode || 404, title: "Задача не найдена", message: error.message, requestId, signedIn: true }), requestId, method);
+      }
+      return;
+    }
     if (method === "POST" && path === "/uploads/mapping") { if (!requireHr()) return; const form = await csrfForm(); const mapping = {}; for (let index = 0; index < Number(form.get("headerCount") || 0); index += 1) mapping[form.get(`header_${index}`)] = form.get(`map_${index}`); try { const preview = importer.previewDraft({ draftId: form.get("draftId"), userId: session.user_id, mapping }); send(response, 200, "text/html; charset=utf-8", importPreviewPage({ appName: config.appName, session, preview }), requestId); } catch (error) { logger.warning("import_mapping_rejected", "Сопоставление или данные отклонены", { requestId, code: error.code }); send(response, error.statusCode || 422, "text/html; charset=utf-8", importPreviewPage({ appName: config.appName, session, error: error.message, rowErrors: error.details?.rowErrors || [] }), requestId); } return; }
-    if (method === "POST" && path === "/uploads/publish") { if (!requireHr()) return; const form = await csrfForm(); try { const result = importer.publish({ previewId: form.get("previewId"), userId: session.user_id, uploadId: form.get("uploadId")?.trim() || null, correctionReason: form.get("correctionReason") || "" }); redirect(response, `/uploads?published=${encodeURIComponent(result.versionId)}`, requestId); } catch (error) { logger.warning("import_publish_rejected", "Публикация импорта отклонена", { requestId, code: error.code }); send(response, error.statusCode || 422, "text/html; charset=utf-8", importPreviewPage({ appName: config.appName, session, error: error.message }), requestId); } return; }
+    if (method === "POST" && path === "/uploads/publish") { if (!requireHr()) return; const form = await csrfForm(); try { const result = importer.publish({ previewId: form.get("previewId"), userId: session.user_id, uploadId: form.get("uploadId")?.trim() || null, correctionReason: form.get("correctionReason") || "" }); redirect(response, `/uploads?published=${encodeURIComponent(result.versionId || result.importId || "published")}`, requestId); } catch (error) { logger.warning("import_publish_rejected", "Публикация импорта отклонена", { requestId, code: error.code }); send(response, error.statusCode || 422, "text/html; charset=utf-8", importPreviewPage({ appName: config.appName, session, error: error.message }), requestId); } return; }
 
     const originalMatch = path.match(/^\/uploads\/versions\/([^/]+)\/original$/u);
     if (new Set(["GET", "HEAD"]).has(method) && originalMatch) {

@@ -1,13 +1,19 @@
 {
   "name": "hr-workforce-analytics",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
-  "description": "Локальный сервис HR-аналитики со сводкой исполнительного директора",
+  "description": "HR-аналитика с production-проверками и изолированным восстановлением",
   "type": "module",
   "scripts": {
     "start": "node src/server.js",
-    "check": "node --check src/server.js && node --check src/config.js && node --check src/logger.js && node --check src/app.js && node --check src/auth/database.js && node --check src/auth/admin.js && node --check src/auth/passwords.js && node --check src/auth/service.js && node --check src/auth/views.js && node --check src/business/database.js && node --check src/business/storage.js && node --check src/business/workforce.js && node --check src/import/xlsx.js && node --check src/import/service.js && node --check src/public/auth.js",
-    "test": "node --test"
+    "check": "node --check src/server.js && node --check src/config.js && node --check src/logger.js && node --check src/app.js && node --check src/branding.js && node --check src/auth/database.js && node --check src/auth/admin.js && node --check src/auth/passwords.js && node --check src/auth/service.js && node --check src/auth/views.js && node --check src/business/database.js && node --check src/business/storage.js && node --check src/business/workforce.js && node --check src/import/xlsx.js && node --check src/import/dashboard-workbook.js && node --check src/import/service.js && node --check src/import/worker.js && node --check src/ops/backup.js && node --check src/public/auth.js && node --check scripts/backup.js && node --check scripts/restore.js && node --check scripts/load-runner.js && node --check scripts/prepare-load-fixture.js && node --check scripts/query-plans.js",
+    "test": "node --test",
+    "backup": "node scripts/backup.js",
+    "restore": "node scripts/restore.js",
+    "load:test": "node scripts/load-runner.js",
+    "load:prepare": "node scripts/prepare-load-fixture.js",
+    "query:plans": "node scripts/query-plans.js",
+    "import:termination-reasons": "node scripts/import-termination-reasons.js"
   },
   "engines": {
     "node": ">=22"

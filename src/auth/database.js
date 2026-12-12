@@ -85,6 +85,12 @@ const MIGRATION = `
   );
   CREATE INDEX IF NOT EXISTS sessions_user_id_idx ON sessions(user_id);
   CREATE INDEX IF NOT EXISTS sessions_last_seen_idx ON sessions(last_seen_at);
+  CREATE TABLE IF NOT EXISTS user_departments (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    department_code TEXT NOT NULL,
+    PRIMARY KEY (user_id, department_code)
+  );
+  CREATE INDEX IF NOT EXISTS user_departments_department_idx ON user_departments(department_code);
   CREATE TABLE IF NOT EXISTS login_failures (
     login_hash TEXT PRIMARY KEY,
     attempts INTEGER NOT NULL,
@@ -126,6 +132,8 @@ export function openAuthDatabase(databasePath, { seedTestUsers = false, now = ()
     database.exec(MIGRATION);
     database.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?)").run(now().toISOString());
     database.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?)").run(now().toISOString());
+    database.prepare("INSERT OR IGNORE INTO user_departments (user_id, department_code) SELECT id, COALESCE(department_code, 'COMPANY') FROM users").run();
+    database.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?)").run(now().toISOString());
     database.prepare("INSERT OR IGNORE INTO auth_settings (key, value, updated_at) VALUES ('session_idle_minutes', '30', ?)").run(now().toISOString());
     database.exec("COMMIT");
   } catch (error) {
@@ -147,6 +155,7 @@ function seedUsers(database, now) {
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const createdAt = now.toISOString();
+  const insertDepartment = database.prepare("INSERT OR IGNORE INTO user_departments (user_id, department_code) VALUES (?, ?)");
 
   database.exec("BEGIN IMMEDIATE");
   try {
@@ -172,6 +181,7 @@ function seedUsers(database, now) {
         createdAt,
         createdAt
       );
+      insertDepartment.run(account.id, account.departmentCode || "COMPANY");
     }
     database.exec("COMMIT");
   } catch (error) {

@@ -1,4 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
+import { Worker } from "node:worker_threads";
+import { DASHBOARD_SCOPES, extractDashboardWorkbook, isDashboardWorkbook } from "./dashboard-workbook.js";
+import { extractTerminationReasonsWorkbook, isTerminationReasonsWorkbook } from "./termination-reasons.js";
 import { parseXlsx, XlsxError } from "./xlsx.js";
 
 const REQUIRED = ["Код подразделения", "Период", "Численность", "Приёмы", "Увольнения", "Текучесть", "Прирост"];
@@ -18,14 +21,21 @@ export class ImportError extends Error {
   }
 }
 
-export function createImportService({ businessStorage, logger, now = () => new Date(), previewTtlMs = 15 * 60 * 1000 }) {
+export function createImportService({ businessStorage, logger, now = () => new Date(), previewTtlMs = 15 * 60 * 1000, parseTimeoutMs = 90 * 1000 }) {
   const previews = new Map();
   const drafts = new Map();
+  const jobs = new Map();
+  const pendingJobs = [];
+  let activeJobs = 0;
 
-  function parseUpload({ content, filename }) {
+  function validateUpload({ content, filename }) {
     if (!Buffer.isBuffer(content) || content.length === 0) throw new ImportError("EMPTY_FILE", "Выберите файл Excel");
     if (content.length > 10 * 1024 * 1024) throw new ImportError("FILE_TOO_LARGE", "Файл превышает 10 МиБ", 413);
     if (!filename.toLowerCase().endsWith(".xlsx")) throw new ImportError("WRONG_EXTENSION", "Выберите файл с расширением .xlsx");
+  }
+
+  function parseUpload({ content, filename }) {
+    validateUpload({ content, filename });
     let parsed;
     try { parsed = parseXlsx(content); } catch (error) {
       logger?.warning("import_parse_rejected", "Файл Excel отклонён", { code: error.code });
@@ -37,14 +47,153 @@ export function createImportService({ businessStorage, logger, now = () => new D
     return parsed;
   }
 
-  function inspect({ content, filename, period, userId }) {
-    const parsed = parseUpload({ content, filename });
+  function createDraft({ content, filename, period, userId, parsed }) {
     if (!/^\d{4}-(0[1-9]|1[0-2])$/u.test(period)) throw new ImportError("INVALID_PERIOD", "Укажите период в формате ГГГГ-ММ");
     const saved = businessStorage.getImportMapping("movement");
     const suggestions = Object.fromEntries(parsed.headers.map((header) => [header, saved[header] || ALIASES.get(header) || (FIELDS.includes(header) ? header : "")]));
     const id = randomUUID();
     drafts.set(id, { id, content, filename, period, userId, parsed, createdAt: now() });
     return { id, filename, period, sheetName: parsed.sheetName, headers: parsed.headers, suggestions, required: REQUIRED, fields: FIELDS, examples: Object.fromEntries(parsed.headers.map((header, index) => [header, parsed.rows[0]?.[index] ?? ""])) };
+  }
+
+  function combinedClassification(metrics, vacancies) {
+    const metricResult = businessStorage.classifyMetrics(metrics);
+    const vacancyMonths = [...new Set(metrics
+      .filter((item) => item.metricCode === "vacancies" && item.periodType === "MONTH")
+      .map((item) => item.periodId))];
+    const vacancyResult = businessStorage.classifyVacancies(vacancies, vacancyMonths);
+    return {
+      details: metricResult.details,
+      vacancyDetails: vacancyResult.details,
+      added: metricResult.added + vacancyResult.added,
+      updated: metricResult.updated + vacancyResult.updated,
+      skipped: metricResult.skipped + vacancyResult.skipped,
+      removedVacancies: vacancyResult.removed,
+      suggestedUploadId: metricResult.details.find((item) => item.state === "UPDATED" && item.previousUploadId)?.previousUploadId || vacancyResult.suggestedUploadId || null
+    };
+  }
+
+  function buildDashboardPreview({ content, filename, userId, workbook }) {
+    const extracted = extractDashboardWorkbook(workbook, { snapshotDate: now() });
+    const classification = combinedClassification(extracted.metrics, extracted.vacancies);
+    const id = randomUUID();
+    const createdAt = now();
+    const record = {
+      id, userId, content, filename, profile: extracted.profile, period: extracted.latestMovementMonth,
+      periods: extracted.periods, metrics: extracted.metrics, vacancies: extracted.vacancies,
+      departments: extracted.departments,
+      digest: createHash("sha256").update(content).digest("hex"), createdAt, classification,
+      suggestedUploadId: classification.suggestedUploadId
+    };
+    previews.set(id, record);
+    logger?.info("import_preview_ready", "Предпросмотр единой книги подготовлен", { previewId: id, periods: extracted.periods.length, metrics: extracted.metrics.length, vacancies: extracted.vacancies.length });
+    return {
+      kind: "dashboard", preview: {
+        id, profile: extracted.profile, filename, period: extracted.latestMovementMonth, periods: extracted.periods,
+        snapshotMonth: extracted.snapshotMonth, sheetName: extracted.sheets.join(", "), rows: extracted.rows,
+        metrics: extracted.metrics.length, vacancies: extracted.vacancies.length,
+        mapping: { "Годовые листы": "Движение, численность, текучесть, укомплектованность и сотрудники на ИС", "вакансии": "Реестр и количество вакансий" },
+        sample: classification.details.slice(0, 10).map((item) => ({ ...item, scopeName: item.scopeCode === "COMPANY" ? "Компания" : DASHBOARD_SCOPES.find((scope) => scope.code === item.scopeCode)?.name || item.scopeCode })),
+        totals: { added: classification.added, updated: classification.updated, skipped: classification.skipped },
+        suggestedUploadId: classification.suggestedUploadId, createdAt: createdAt.toISOString()
+      }
+    };
+  }
+
+  function buildTerminationPreview({ content, filename, userId, workbook }) {
+    const year = filename.match(/(?:^|\D)(20\d{2})(?:\D|$)/u)?.[1];
+    if (!year) throw new ImportError("INVALID_YEAR", "Укажите год в названии файла причин увольнений, например «Причины увольнения 2027.xlsx»");
+    const extracted = extractTerminationReasonsWorkbook(workbook, { year });
+    const classification = businessStorage.classifyTerminationReasons({ content, year, rowCount: extracted.records.length });
+    const periods = [...new Set(extracted.records.map((item) => item.periodId))].sort();
+    const id = randomUUID();
+    const createdAt = now();
+    previews.set(id, { id, userId, content, filename, profile: "termination_reasons_v1", year, periods, records: extracted.records, createdAt, classification });
+    logger?.info("termination_preview_ready", "Предпросмотр причин увольнений подготовлен", { previewId: id, year, rows: extracted.records.length });
+    return { kind: "termination", preview: {
+      id, profile: "termination_reasons_v1", filename, period: year, periods, sheetName: extracted.sheetName,
+      rows: extracted.records.length, metrics: extracted.records.length,
+      mapping: { "Причины": "Причины увольнений, группы стажа и подразделения" },
+      sample: extracted.records.slice(0, 10).map((item) => ({ scopeCode: item.departmentCode, periodId: item.periodId, metricCode: item.reason, value: item.tenureGroup, unit: "" })),
+      totals: {
+        added: classification.state === "ADDED" ? extracted.records.length : 0,
+        updated: classification.state === "UPDATED" ? extracted.records.length : 0,
+        skipped: classification.state === "SKIPPED" ? extracted.records.length : 0
+      }, suggestedUploadId: classification.importId, createdAt: createdAt.toISOString()
+    } };
+  }
+
+  function createJobResult(input) {
+    if (isDashboardWorkbook(input.parsed)) return buildDashboardPreview({ ...input, workbook: input.parsed });
+    if (isTerminationReasonsWorkbook(input.parsed)) return buildTerminationPreview({ ...input, workbook: input.parsed });
+    const first = input.parsed.sheets[0];
+    return { kind: "legacy", draft: createDraft({ ...input, parsed: { sheetName: first.name, headers: (first.rows[0] || []).map((value) => String(value).trim()), rows: first.rows.slice(1) } }) };
+  }
+
+  function inspect({ content, filename, period, userId }) {
+    const parsed = parseUpload({ content, filename });
+    return createDraft({ content, filename, period, userId, parsed });
+  }
+
+  function parseInWorker(content) {
+    return new Promise((resolve, reject) => {
+      const worker = new Worker(new URL("./worker.js", import.meta.url), { workerData: content, execArgv: [] });
+      const timeout = setTimeout(() => {
+        void worker.terminate();
+        reject(new ImportError("PARSE_TIMEOUT", "Проверка Excel превысила 90 секунд. Уменьшите файл или проверьте его структуру", 422));
+      }, parseTimeoutMs);
+      worker.once("message", (message) => {
+        clearTimeout(timeout);
+        if (message.ok) resolve(message.parsed);
+        else reject(new ImportError(message.error.code || "PARSE_FAILED", message.error.message || "Не удалось прочитать Excel", message.error.statusCode || 422));
+      });
+      worker.once("error", (error) => { clearTimeout(timeout); reject(error); });
+      worker.once("exit", (code) => { if (code !== 0) { clearTimeout(timeout); reject(new ImportError("WORKER_EXIT", "Проверка Excel была прервана")); } });
+    });
+  }
+
+  function processQueue() {
+    while (activeJobs < 1 && pendingJobs.length > 0) {
+      const job = pendingJobs.shift();
+      activeJobs += 1;
+      job.status = "PROCESSING";
+      job.startedAt = now();
+      logger?.info("import_check_started", "Начата проверка Excel из очереди", { jobId: job.id, queued: pendingJobs.length });
+      void parseInWorker(job.content).then((parsed) => {
+        job.result = createJobResult({ ...job, parsed });
+        job.status = "READY";
+        job.completedAt = now();
+        delete job.content;
+        logger?.info("import_check_ready", "Проверка Excel из очереди завершена", { jobId: job.id });
+      }).catch((error) => {
+        job.status = "ERROR";
+        job.completedAt = now();
+        job.error = { code: error.code || "PARSE_FAILED", message: error.message, statusCode: error.statusCode || 422 };
+        delete job.content;
+        if (error instanceof ImportError) logger?.warning("import_check_rejected", "Excel из очереди отклонён", { jobId: job.id, code: error.code });
+        else logger?.error("import_check_failed", "Сбой worker проверки Excel", { jobId: job.id, errorName: error.name });
+      }).finally(() => {
+        activeJobs -= 1;
+        processQueue();
+      });
+    }
+  }
+
+  function enqueueInspect({ content, filename, period, userId }) {
+    validateUpload({ content, filename });
+    const id = randomUUID();
+    const job = { id, content, filename, period: period || "", userId, status: "QUEUED", createdAt: now() };
+    jobs.set(id, job);
+    pendingJobs.push(job);
+    logger?.info("import_check_queued", "Excel поставлен в очередь проверки", { jobId: id, position: pendingJobs.length });
+    setImmediate(processQueue);
+    return { id, status: job.status, position: pendingJobs.length };
+  }
+
+  function getJob(jobId, userId) {
+    const job = jobs.get(jobId);
+    if (!job || job.userId !== userId) throw new ImportError("JOB_NOT_FOUND", "Задача проверки не найдена", 404);
+    return { id: job.id, status: job.status, filename: job.filename, period: job.period, result: job.result, error: job.error, position: job.status === "QUEUED" ? pendingJobs.findIndex((item) => item.id === job.id) + 1 : 0 };
   }
 
   function buildPreview({ content, filename, period, userId, parsed, mapping = {} }) {
@@ -88,9 +237,9 @@ export function createImportService({ businessStorage, logger, now = () => new D
     const id = randomUUID();
     const createdAt = now();
     const digest = createHash("sha256").update(content).digest("hex");
-    const classification = businessStorage.classifyMetrics(metrics);
-    const suggestedUploadId = classification.details.find((item) => item.state === "UPDATED" && item.previousUploadId)?.previousUploadId || null;
-    const record = { id, userId, content, filename, period, metrics, headers: parsed.headers, mapping: Object.fromEntries(parsed.headers.map((header, index) => [header, resolved[index]])), digest, createdAt, classification, suggestedUploadId };
+    const classification = combinedClassification(metrics, []);
+    const suggestedUploadId = classification.suggestedUploadId;
+    const record = { id, userId, content, filename, period, periods: [period], metrics, vacancies: [], headers: parsed.headers, mapping: Object.fromEntries(parsed.headers.map((header, index) => [header, resolved[index]])), digest, createdAt, classification, suggestedUploadId };
     previews.set(id, record);
     logger?.info("import_preview_ready", "Предпросмотр Excel подготовлен", { previewId: id, rows: parsed.rows.length, metrics: metrics.length });
     return { id, filename, period, sheetName: parsed.sheetName, rows: parsed.rows.length, metrics: metrics.length, headers: parsed.headers, mapping: record.mapping, sample: classification.details.slice(0, 10), totals: { added: classification.added, updated: classification.updated, skipped: classification.skipped }, suggestedUploadId, createdAt: createdAt.toISOString() };
@@ -116,9 +265,28 @@ export function createImportService({ businessStorage, logger, now = () => new D
       logger?.warning("stale_import_preview", "Отклонена публикация устаревшего предпросмотра", { previewId, userId });
       throw new ImportError("STALE_PREVIEW", "Предпросмотр устарел. Нажмите «Проверить ещё раз» и повторите публикацию", 409);
     }
-    const currentClassification = businessStorage.classifyMetrics(record.metrics);
-    const previewSignature = record.classification.details.map((item) => `${item.scopeCode}|${item.metricCode}|${item.state}|${item.previousValue}`).join(";");
-    const currentSignature = currentClassification.details.map((item) => `${item.scopeCode}|${item.metricCode}|${item.state}|${item.previousValue}`).join(";");
+    if (record.profile === "termination_reasons_v1") {
+      try {
+        const current = businessStorage.classifyTerminationReasons({ content: record.content, year: record.year, rowCount: record.records.length });
+        if (current.state !== record.classification.state || current.importId !== record.classification.importId) {
+          previews.delete(previewId);
+          throw new ImportError("STALE_PREVIEW", "Данные причин увольнений изменились после проверки. Нажмите «Проверить ещё раз»", 409);
+        }
+        if (current.state === "UPDATED" && uploadId !== current.importId) throw new ImportError("CORRECTION_REQUIRED", "Подтвердите замену данных за существующий год", 409);
+        if (current.state === "UPDATED" && !correctionReason.trim()) throw new ImportError("CORRECTION_REASON_REQUIRED", "Для замены укажите причину", 409);
+        const result = businessStorage.importTerminationReasons({ filename: record.filename, content: record.content, year: record.year, records: record.records, createdBy: userId, replacesImportId: uploadId, correctionReason });
+        previews.delete(previewId);
+        logger?.info("termination_import_published", "Причины увольнений опубликованы", { previewId, importId: result.importId, rows: result.rowCount, skipped: result.skipped });
+        return result;
+      } catch (error) {
+        logger?.error("termination_import_failed", "Не удалось опубликовать причины увольнений", { previewId, errorName: error.name, errorCode: error.code });
+        throw error;
+      }
+    }
+    const currentClassification = combinedClassification(record.metrics, record.vacancies || []);
+    const signature = (classification) => `${classification.details.map((item) => `${item.scopeCode}|${item.metricCode}|${item.periodType}|${item.periodId}|${item.state}|${item.previousValue}`).join(";")}#${classification.vacancyDetails.map((item) => `${item.vacancyId}|${item.snapshotMonth}|${item.state}`).join(";")}#${classification.removedVacancies}`;
+    const previewSignature = signature(record.classification);
+    const currentSignature = signature(currentClassification);
     if (previewSignature !== currentSignature) {
       previews.delete(previewId);
       logger?.warning("stale_import_preview", "Данные изменились после предпросмотра", { previewId, userId });
@@ -137,13 +305,15 @@ export function createImportService({ businessStorage, logger, now = () => new D
         sourceType: "movement",
         originalFilename: record.filename,
         content: record.content,
-        periods: [record.period],
+        periods: record.periods || [record.period],
         createdBy: userId,
         correctionReason: correctionReason.trim() || null,
-        metrics: record.metrics
+        metrics: record.metrics,
+        vacancies: record.vacancies || [],
+        departments: record.departments || []
       });
       previews.delete(previewId);
-      businessStorage.saveImportMapping("movement", record.mapping, userId);
+      if (record.mapping) businessStorage.saveImportMapping("movement", record.mapping, userId);
       logger?.info("import_published", "Excel опубликован", { previewId, uploadId: result.uploadId, versionId: result.versionId, correction: Boolean(uploadId) });
       return result;
     } catch (error) {
@@ -152,5 +322,5 @@ export function createImportService({ businessStorage, logger, now = () => new D
     }
   }
 
-  return { inspect, preview, previewDraft, publish };
+  return { inspect, enqueueInspect, getJob, preview, previewDraft, publish };
 }

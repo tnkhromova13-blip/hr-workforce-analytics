@@ -16,3 +16,24 @@ for (const form of document.querySelectorAll("[data-loading-form]")) {
     for (const button of form.querySelectorAll("button")) button.disabled = true;
   });
 }
+
+const sidebarToggle = document.querySelector("[data-sidebar-toggle]");
+const appShell = sidebarToggle?.closest(".app-shell");
+if (sidebarToggle && appShell) {
+  const storageKey = "hr-analytics-sidebar-collapsed";
+  const setSidebarCollapsed = (collapsed) => {
+    appShell.classList.toggle("sidebar-collapsed", collapsed);
+    sidebarToggle.setAttribute("aria-expanded", String(!collapsed));
+    sidebarToggle.setAttribute("aria-label", collapsed ? "Показать левую панель" : "Скрыть левую панель");
+    sidebarToggle.setAttribute("title", collapsed ? "Показать левую панель" : "Скрыть левую панель");
+    sidebarToggle.querySelector("span").textContent = collapsed ? "›" : "‹";
+  };
+  let collapsed = false;
+  try { collapsed = localStorage.getItem(storageKey) === "true"; } catch {}
+  setSidebarCollapsed(collapsed);
+  sidebarToggle.addEventListener("click", () => {
+    collapsed = !appShell.classList.contains("sidebar-collapsed");
+    setSidebarCollapsed(collapsed);
+    try { localStorage.setItem(storageKey, String(collapsed)); } catch {}
+  });
+}

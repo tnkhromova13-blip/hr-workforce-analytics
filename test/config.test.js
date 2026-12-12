@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseEnvFile, validateConfig } from "../src/config.js";
+import { loadConfig, parseEnvFile, validateConfig } from "../src/config.js";
 
 const validValues = {
   APP_NAME: "HR analytics",
@@ -44,6 +44,10 @@ test("validateConfig accepts the current local configuration", () => {
   assert.equal(config.fileStoragePath, "storage/originals");
   assert.equal(config.maxOriginalFileBytes, 10485760);
   assert.equal(config.seedBusinessData, true);
+  assert.equal(config.publicOrigin, null);
+  assert.equal(config.loginSourceLimit, 30);
+  assert.equal(config.recoverySourceLimit, 10);
+  assert.equal(config.backupMaxAgeHours, 24);
 });
 
 test("validateConfig explains a missing required setting", () => {
@@ -59,4 +63,19 @@ test("validateConfig rejects invalid authentication settings", () => {
   assert.throws(() => validateConfig({ ...validValues, SESSION_IDLE_MINUTES: "0" }), /SESSION_IDLE_MINUTES/u);
   assert.throws(() => validateConfig({ ...validValues, SEED_TEST_USERS: "yes" }), /true или false/u);
   assert.throws(() => validateConfig({ ...validValues, SEED_BUSINESS_DATA: "yes" }), /true или false/u);
+});
+
+test("production requires HTTPS and disables synthetic seed data", () => {
+  assert.throws(() => validateConfig({ ...validValues, APP_ENV: "production", SEED_TEST_USERS: "false", SEED_BUSINESS_DATA: "false" }), /PUBLIC_ORIGIN/u);
+  assert.throws(() => validateConfig({ ...validValues, APP_ENV: "production", PUBLIC_ORIGIN: "http://hr.example.ru", SEED_TEST_USERS: "false", SEED_BUSINESS_DATA: "false" }), /HTTPS/u);
+  assert.throws(() => validateConfig({ ...validValues, APP_ENV: "production", PUBLIC_ORIGIN: "https://hr.example.ru" }), /начальное заполнение/u);
+  const production = validateConfig({ ...validValues, APP_ENV: "production", PUBLIC_ORIGIN: "https://hr.example.ru", SEED_TEST_USERS: "false", SEED_BUSINESS_DATA: "false", TRUST_PROXY: "true" });
+  assert.equal(production.publicOrigin, "https://hr.example.ru");
+  assert.equal(production.trustProxy, true);
+});
+
+test("loadConfig accepts environment-only configuration for systemd", () => {
+  const config = loadConfig({ envPath: "missing-production-config.env", processEnv: validValues });
+  assert.equal(config.appName, "HR analytics");
+  assert.equal(config.port, 4173);
 });

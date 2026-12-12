@@ -30,8 +30,12 @@ ${body}
 </html>`;
 }
 
-function logo(appName) {
-  return `<div class="brand"><span class="brand-mark" aria-hidden="true">✓</span><span>${escapeHtml(appName)}</span></div>`;
+function logo(appName, sidebar = false) {
+  return `<div class="brand"><img class="brand-logo" src="/brand-logo" alt="Логотип ${escapeHtml(appName)}"${sidebar ? ` style="width:198px;max-width:100%;height:72px;flex:0 1 198px"` : ""}></div>`;
+}
+
+function sidebarToggle() {
+  return `<button class="sidebar-toggle" type="button" data-sidebar-toggle aria-label="Скрыть левую панель" aria-expanded="true" title="Скрыть левую панель"><span aria-hidden="true">‹</span></button>`;
 }
 
 function fieldError(message) {
@@ -90,10 +94,10 @@ export function passwordPage({ appName, session, required = false, errors = {}, 
 
 function navItems(session, activePath) {
   const items = [
-    ["/dashboard", "Дашборд персонала", ["HR", "DIRECTOR", "MANAGER"]],
-    ["/planning", "Планирование персонала", ["HR", "DIRECTOR", "MANAGER"]],
+    ["/dashboard", "Дашборд персонала", ["HR"]],
     ["/uploads", "Загрузка данных", ["HR"]],
-    ["/users", "Пользователи", ["HR"]]
+    ["/users", "Пользователи", ["HR"]],
+    ["/branding", "Логотип", ["HR"]]
   ];
   return items
     .filter(([, , roles]) => roles.includes(session.role))
@@ -104,6 +108,7 @@ function navItems(session, activePath) {
 export function workspacePage({ appName, session, path, title, description, flash = "" }) {
   const scope = session.role === "MANAGER" ? `Подразделение ${session.department_code}` : "Вся компания";
   const body = `<div class="app-shell">
+    ${sidebarToggle()}
     <aside class="sidebar">
       ${logo(appName)}
       <nav aria-label="Главное меню">${navItems(session, path)}</nav>
@@ -128,12 +133,13 @@ export function storagePage({ appName, session, summary, flash = "" }) {
   </tr>`).join("");
   const unverified = [...new Set(summary.versions.flatMap((version) => version.unverifiedFields))];
   const body = `<div class="app-shell">
-    <aside class="sidebar">${logo(appName)}<nav aria-label="Главное меню">${navItems(session, "/uploads")}</nav><div class="profile-card"><span class="avatar">${escapeHtml(session.first_name[0])}${escapeHtml(session.last_name[0])}</span><div><strong>${escapeHtml(session.first_name)} ${escapeHtml(session.last_name)}</strong><span>${escapeHtml(ROLE_LABELS[session.role])}</span></div></div></aside>
+    ${sidebarToggle()}
+    <aside class="sidebar">${logo(appName, true)}<nav aria-label="Главное меню">${navItems(session, "/uploads")}</nav><div class="profile-card"><span class="avatar">${escapeHtml(session.first_name[0])}${escapeHtml(session.last_name[0])}</span><div><strong>${escapeHtml(session.first_name)} ${escapeHtml(session.last_name)}</strong><span>${escapeHtml(ROLE_LABELS[session.role])}</span></div></div></aside>
     <main class="workspace">
       <header class="workspace-header"><div><span class="section-label">Этап 4 · Инструменты администратора</span><h1>Загрузка данных</h1><p class="muted">Проверка Excel, публикация и история версий</p></div><div class="profile-actions"><a class="button secondary" href="/security">Безопасность</a><form method="post" action="/logout"><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><button class="button ghost" type="submit">Выйти</button></form></div></header>
       ${flash ? `<div class="alert alert-success" role="status">${escapeHtml(flash)}</div>` : ""}
-      <section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Новая загрузка</span><h2>Проверить файл движения персонала</h2></div><a class="button secondary" href="/uploads/template">Скачать шаблон</a></div>
-      <form method="post" action="/uploads/preview" enctype="multipart/form-data" class="admin-form"><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><label class="field"><span>Период</span><input name="period" type="month" required></label><label class="field"><span>Excel до 10 МиБ</span><input name="file" type="file" accept=".xlsx" required></label><button class="button primary" type="submit">Проверить файл</button></form></section>
+      <section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Новая загрузка</span><h2>Загрузить данные для дашборда</h2><p class="muted">Загрузите по очереди книгу «движение сотрудников» и книгу «Причины увольнения ГГГГ». Годовые листы 2026, 2027 и последующие определяются автоматически.</p></div></div>
+      <form method="post" action="/uploads/preview" enctype="multipart/form-data" class="admin-form"><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><label class="field"><span>Excel до 10 МиБ</span><input name="file" type="file" accept=".xlsx" required></label><button class="button primary" type="submit">Проверить файл</button></form></section>
       <div class="summary-grid"><article><span>Версии</span><strong>${summary.counts.upload_versions}</strong></article><article><span>Показатели</span><strong>${summary.counts.metric_values}</strong></article><article><span>Вакансии</span><strong>${summary.counts.vacancy_snapshots}</strong></article><article><span>Планы</span><strong>${summary.counts.plans}</strong></article></div>
       <section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Сохранённые версии</span><h2>Оригиналы и идентификаторы</h2></div><span class="status-pill">Целостность проверена</span></div><div class="table-scroll"><table><thead><tr><th>Источник</th><th>Период</th><th>Идентификатор версии</th><th>Файл</th><th></th></tr></thead><tbody>${versionRows}</tbody></table></div></section>
       <section class="notice"><strong>Поля требуют сверки с обезличенными Excel</strong><p>Используются синтетические файлы. Пока не подтверждены: ${escapeHtml(unverified.join(", "))}.</p></section>
@@ -142,15 +148,22 @@ export function storagePage({ appName, session, summary, flash = "" }) {
   return documentShell({ title: "Загрузка данных", appName, body, pageClass: "app-page" });
 }
 
-function appFrame({ appName, session, activePath, title, subtitle, content, stageLabel = "Этап 4 · Инструменты администратора" }) {
-  return documentShell({ title, appName, pageClass: "app-page", body: `<div class="app-shell"><aside class="sidebar">${logo(appName)}<nav aria-label="Главное меню">${navItems(session, activePath)}</nav><div class="profile-card"><span class="avatar">${escapeHtml(session.first_name[0])}${escapeHtml(session.last_name[0])}</span><div><strong>${escapeHtml(session.first_name)} ${escapeHtml(session.last_name)}</strong><span>${escapeHtml(ROLE_LABELS[session.role])}</span></div></div></aside><main class="workspace"><header class="workspace-header"><div><span class="section-label">${escapeHtml(stageLabel)}</span><h1>${escapeHtml(title)}</h1><p class="muted">${escapeHtml(subtitle)}</p></div><div class="profile-actions"><a class="button secondary" href="/security">Безопасность</a><form method="post" action="/logout"><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><button class="button ghost" type="submit">Выйти</button></form></div></header>${content}</main></div>` });
+function appFrame({ appName, session, activePath, title, subtitle, content, stageLabel = "Этап 4 · Инструменты администратора", sidebarLogo = true, headerIntro = true }) {
+  return documentShell({ title, appName, pageClass: "app-page", body: `<div class="app-shell">${sidebarToggle()}<aside class="sidebar">${sidebarLogo ? logo(appName, true) : ""}<nav aria-label="Главное меню">${navItems(session, activePath)}</nav><div class="profile-card"><span class="avatar">${escapeHtml(session.first_name[0])}${escapeHtml(session.last_name[0])}</span><div><strong>${escapeHtml(session.first_name)} ${escapeHtml(session.last_name)}</strong><span>${escapeHtml(ROLE_LABELS[session.role])}</span></div></div></aside><main class="workspace"><header class="workspace-header ${headerIntro ? "" : "actions-only"}">${headerIntro ? `<div><span class="section-label">${escapeHtml(stageLabel)}</span><h1>${escapeHtml(title)}</h1><p class="muted">${escapeHtml(subtitle)}</p></div>` : ""}<div class="profile-actions"><a class="button secondary" href="/security">Безопасность</a><form method="post" action="/logout"><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><button class="button ghost" type="submit">Выйти</button></form></div></header>${content}</main></div>` });
 }
 
 export function importPreviewPage({ appName, session, preview, error = "", rowErrors = [] }) {
-  const rows = preview?.sample?.map((metric) => `<tr><td>${escapeHtml(metric.scopeCode)}</td><td>${escapeHtml(metric.periodId)}</td><td>${escapeHtml(metric.metricCode)}</td><td>${escapeHtml(metric.value)}</td><td>${escapeHtml(metric.unit)}</td></tr>`).join("") || "";
+  const rows = preview?.sample?.map((metric) => `<tr><td>${escapeHtml(metric.scopeName || metric.scopeCode)}</td><td>${escapeHtml(metric.periodId)}</td><td>${escapeHtml(metric.metricCode)}</td><td>${escapeHtml(metric.value)}</td><td>${escapeHtml(metric.unit)}</td></tr>`).join("") || "";
   const mapping = preview ? Object.entries(preview.mapping).map(([source, target]) => `${escapeHtml(source)} → ${escapeHtml(target)}`).join(" · ") : "";
-  const content = `${error ? `<div class="alert alert-error" role="alert"><strong>Файл не прошёл проверку</strong><span>${escapeHtml(error)}</span>${rowErrors.map((item) => `<span>${escapeHtml(item)}</span>`).join("")}</div><a class="button secondary" href="/uploads">Вернуться к загрузке</a>` : `<div class="alert alert-success" role="status"><strong>Файл проверен</strong><span>${preview.rows} строк, ${preview.metrics} значений. Проверка: ${escapeHtml(new Date(preview.createdAt).toLocaleString("ru-RU"))}</span></div><div class="summary-grid"><article><span>Добавлено значений</span><strong>${preview.totals.added}</strong></article><article><span>Обновлено значений</span><strong>${preview.totals.updated}</strong></article><article><span>Пропущено без изменений</span><strong>${preview.totals.skipped}</strong></article><article><span>Ошибок</span><strong>0</strong></article></div><section class="notice"><strong>Сопоставление столбцов</strong><p>${mapping}</p></section><section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Предпросмотр</span><h2>${escapeHtml(preview.filename)}</h2></div><span class="status-pill">${escapeHtml(preview.period)}</span></div><div class="table-scroll"><table><thead><tr><th>Подразделение</th><th>Период</th><th>Показатель</th><th>Значение</th><th>Единица</th></tr></thead><tbody>${rows}</tbody></table></div><form method="post" action="/uploads/publish" class="admin-form"><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><input type="hidden" name="previewId" value="${escapeHtml(preview.id)}"><label class="field"><span>ID загрузки для исправления</span><input name="uploadId" value="${escapeHtml(preview.suggestedUploadId || "")}" ${preview.totals.updated ? "required" : ""}></label><label class="field"><span>Причина исправления${preview.totals.updated ? " (обязательно)" : ""}</span><input name="correctionReason" ${preview.totals.updated ? "required" : ""}></label><button class="button primary" type="submit">${preview.totals.added === 0 && preview.totals.updated === 0 ? "Завершить без новой версии" : "Опубликовать"}</button><a class="button secondary" href="/uploads">Проверить ещё раз</a></form></section>`}`;
+  const periods = preview?.periods?.join(", ") || preview?.period || "";
+  const content = `${error ? `<div class="alert alert-error" role="alert"><strong>Файл не прошёл проверку</strong><span>${escapeHtml(error)}</span>${rowErrors.map((item) => `<span>${escapeHtml(item)}</span>`).join("")}</div><a class="button secondary" href="/uploads">Вернуться к загрузке</a>` : `<div class="alert alert-success" role="status"><strong>Файл проверен</strong><span>${preview.rows} строк, ${preview.metrics} значений${preview.vacancies !== undefined ? `, вакансий: ${preview.vacancies}` : ""}. Проверка: ${escapeHtml(new Date(preview.createdAt).toLocaleString("ru-RU"))}</span></div><div class="summary-grid"><article><span>Добавлено значений</span><strong>${preview.totals.added}</strong></article><article><span>Обновлено значений</span><strong>${preview.totals.updated}</strong></article><article><span>Пропущено без изменений</span><strong>${preview.totals.skipped}</strong></article><article><span>Ошибок</span><strong>0</strong></article></div><section class="notice"><strong>Источники в книге</strong><p>${mapping}</p></section><section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Предпросмотр</span><h2>${escapeHtml(preview.filename)}</h2></div><span class="status-pill">${escapeHtml(periods)}</span></div><div class="table-scroll"><table><thead><tr><th>Подразделение</th><th>Период</th><th>Показатель</th><th>Значение</th><th>Единица</th></tr></thead><tbody>${rows}</tbody></table></div><form method="post" action="/uploads/publish" class="admin-form"><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><input type="hidden" name="previewId" value="${escapeHtml(preview.id)}"><label class="field"><span>ID загрузки для исправления</span><input name="uploadId" value="${escapeHtml(preview.suggestedUploadId || "")}" ${preview.totals.updated ? "required" : ""}></label><label class="field"><span>Причина исправления${preview.totals.updated ? " (обязательно)" : ""}</span><input name="correctionReason" ${preview.totals.updated ? "required" : ""}></label><button class="button primary" type="submit">${preview.totals.added === 0 && preview.totals.updated === 0 ? "Завершить без новой версии" : "Опубликовать"}</button><a class="button secondary" href="/uploads">Проверить ещё раз</a></form></section>`}`;
   return appFrame({ appName, session, activePath: "/uploads", title: "Предпросмотр импорта", subtitle: "Публикация доступна только после успешной проверки", content });
+}
+
+export function importQueuePage({ appName, session, job }) {
+  const waiting = job.status === "QUEUED";
+  const content = `<section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Шаг 1 из 3</span><h2>${waiting ? "Ожидает проверки" : "Проверяем Excel"}</h2><p class="muted">${waiting ? `Позиция в очереди: ${job.position || 1}.` : "Файл обрабатывается в изолированном worker-процессе."} Страница обновится автоматически.</p></div><span class="status-pill">${escapeHtml(job.filename)}</span></div><div class="alert alert-warning" role="status"><strong>${waiting ? "Ожидает проверки" : "Проверка выполняется"}</strong><span>Не закрывайте страницу. Опубликованные данные пока не меняются.</span></div><a class="button secondary" href="/uploads/jobs/${encodeURIComponent(job.id)}">Обновить состояние</a></section>`;
+  return appFrame({ appName, session, activePath: "/uploads", title: "Проверка Excel", subtitle: "Ограниченная очередь импорта", content });
 }
 
 export function importMappingPage({ appName, session, draft }) {
@@ -161,23 +174,38 @@ export function importMappingPage({ appName, session, draft }) {
 }
 
 export function usersPage({ appName, session, users, notifications, audit, flash = "", error = "", temporaryPassword = "", idleMinutes = 30 }) {
-  const rows = users.map((user) => `<tr><td><strong>${escapeHtml(user.first_name)} ${escapeHtml(user.last_name)}</strong><span>${escapeHtml(user.login)} · ${escapeHtml(user.email)}</span></td><td>${escapeHtml(ROLE_LABELS[user.role])}${user.department_code ? `<span>${escapeHtml(user.department_code)}</span>` : ""}</td><td><span class="status-pill">${user.status === "ACTIVE" ? "Активен" : "Архив"}</span></td><td><div class="row-actions"><a class="button secondary" href="/users/${encodeURIComponent(user.id)}">Изменить</a><form method="post" action="/users/${encodeURIComponent(user.id)}/${user.status === "ACTIVE" ? "archive" : "restore"}"><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><button class="button ghost" type="submit">${user.status === "ACTIVE" ? "В архив" : "Восстановить"}</button></form>${user.status === "ACTIVE" ? `<form method="post" action="/users/${encodeURIComponent(user.id)}/reset"><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><button class="button ghost" type="submit">Сбросить пароль</button></form>` : ""}</div></td></tr>`).join("");
+  const rows = users.map((user) => `<tr><td><strong>${escapeHtml(user.first_name)} ${escapeHtml(user.last_name)}</strong><span>${escapeHtml(user.login)} · ${escapeHtml(user.email)}</span></td><td>${escapeHtml(ROLE_LABELS[user.role])}${user.department_codes?.length ? `<span>${escapeHtml(user.department_codes.join(", "))}</span>` : ""}</td><td><span class="status-pill">${user.status === "ACTIVE" ? "Активен" : "Архив"}</span></td><td><div class="row-actions"><a class="button secondary" href="/users/${encodeURIComponent(user.id)}">Изменить</a><form method="post" action="/users/${encodeURIComponent(user.id)}/${user.status === "ACTIVE" ? "archive" : "restore"}"><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><button class="button ghost" type="submit">${user.status === "ACTIVE" ? "В архив" : "Восстановить"}</button></form>${user.status === "ACTIVE" ? `<form method="post" action="/users/${encodeURIComponent(user.id)}/reset"><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><button class="button ghost" type="submit">Сбросить пароль</button></form>` : ""}</div></td></tr>`).join("");
   const recoveryRows = notifications.requests.map((item) => `${escapeHtml(item.created_at)} — ${escapeHtml(item.first_name)} ${escapeHtml(item.last_name)} (${escapeHtml(item.login)})`).join("<br>") || "Открытых запросов нет";
   const content = `${flash ? `<div class="alert alert-success" role="status">${escapeHtml(flash)}</div>` : ""}${error ? `<div class="alert alert-error" role="alert">${escapeHtml(error)}</div>` : ""}${temporaryPassword ? `<div class="alert alert-warning" role="alert"><strong>Временный пароль показан один раз</strong><code>${escapeHtml(temporaryPassword)}</code><span>Передайте его пользователю безопасным способом. Срок — 72 часа.</span></div>` : ""}<div class="summary-grid"><article><span>Пользователи</span><strong>${users.length}</strong></article><article><span>Запросы восстановления</span><strong>${notifications.requests.length}</strong></article><article><span>Временные пароли</span><strong>${notifications.expiring.length}</strong></article><article><span>Записи аудита</span><strong>${audit.length}</strong></article></div><section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Учётные записи</span><h2>Пользователи и доступ</h2></div><a class="button primary" href="/users/new">Добавить пользователя</a></div><div class="table-scroll"><table><thead><tr><th>Пользователь</th><th>Роль</th><th>Статус</th><th>Действия</th></tr></thead><tbody>${rows}</tbody></table></div></section><section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Безопасность</span><h2>Сеансы и запросы</h2></div></div><p>${recoveryRows}</p><form method="post" action="/users/settings" class="admin-form"><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><label class="field"><span>Завершать неактивный сеанс через, минут</span><input type="number" min="5" max="1440" name="idleMinutes" value="${escapeHtml(idleMinutes)}"></label><button class="button secondary" type="submit">Сохранить настройку</button></form></section><section class="notice"><strong>Последние действия</strong><p>${audit.slice(0, 5).map((item) => `${escapeHtml(item.created_at)} — ${escapeHtml(item.action)}`).join("<br>") || "Действий пока нет"}</p></section>`;
   return appFrame({ appName, session, activePath: "/users", title: "Пользователи", subtitle: "Учётные записи, восстановление и аудит", content });
 }
 
-export function userFormPage({ appName, session, user = {}, errors = {}, message = "" }) {
+export function userFormPage({ appName, session, user = {}, errors = {}, message = "", departments = [] }) {
   const edit = Boolean(user.id);
   const input = (name, label, value = "", type = "text") => `<label class="field"><span>${label}</span><input name="${name}" type="${type}" value="${escapeHtml(value)}" aria-invalid="${errors[name] ? "true" : "false"}" required>${fieldError(errors[name])}</label>`;
-  const content = `${message ? `<div class="alert alert-error" role="alert">${escapeHtml(message)}</div>` : ""}<section class="storage-panel"><form method="post" action="${edit ? `/users/${encodeURIComponent(user.id)}` : "/users/new"}" class="admin-form"><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}">${input("firstName", "Имя", user.first_name)}${input("lastName", "Фамилия", user.last_name)}${input("email", "Рабочая почта", user.email, "email")}${input("login", "Логин", user.login)}<label class="field"><span>Роль</span><select name="role"><option value="HR" ${user.role === "HR" ? "selected" : ""}>HR-администратор</option><option value="DIRECTOR" ${user.role === "DIRECTOR" ? "selected" : ""}>ИД</option><option value="MANAGER" ${user.role === "MANAGER" ? "selected" : ""}>Руководитель подразделения</option></select>${fieldError(errors.role)}</label>${input("departmentCode", "Подразделение (для руководителя)", user.department_code)}<button class="button primary" type="submit">${edit ? "Сохранить" : "Создать пользователя"}</button><a class="button secondary" href="/users">Отмена</a></form></section>`;
+  const selectedDepartments = new Set(user.department_codes?.length ? user.department_codes : [user.department_code || "COMPANY"]);
+  const departmentChecks = departments.map((department) => `<label class="department-check"><input type="checkbox" name="departmentCodes" value="${escapeHtml(department.code)}" ${selectedDepartments.has(department.code) ? "checked" : ""}><span>${escapeHtml(department.name)}</span></label>`).join("");
+  const content = `${message ? `<div class="alert alert-error" role="alert">${escapeHtml(message)}</div>` : ""}<section class="storage-panel"><form method="post" action="${edit ? `/users/${encodeURIComponent(user.id)}` : "/users/new"}" class="admin-form"><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}">${input("firstName", "Имя", user.first_name)}${input("lastName", "Фамилия", user.last_name)}${input("email", "Рабочая почта", user.email, "email")}${input("login", "Логин", user.login)}<label class="field"><span>Роль</span><select name="role"><option value="HR" ${user.role === "HR" ? "selected" : ""}>HR-администратор</option><option value="DIRECTOR" ${user.role === "DIRECTOR" ? "selected" : ""}>ИД</option><option value="MANAGER" ${user.role === "MANAGER" ? "selected" : ""}>Руководитель подразделения</option></select>${fieldError(errors.role)}</label><fieldset class="department-access" aria-invalid="${errors.departmentCodes ? "true" : "false"}"><legend>Доступ к данным</legend><div class="department-checks">${departmentChecks}</div><small>Можно выбрать несколько подразделений. «Компания» открывает все подразделения.</small>${fieldError(errors.departmentCodes)}</fieldset><button class="button primary" type="submit">${edit ? "Сохранить" : "Создать пользователя"}</button><a class="button secondary" href="/users">Отмена</a></form></section>`;
   return appFrame({ appName, session, activePath: "/users", title: edit ? "Изменить пользователя" : "Новый пользователь", subtitle: "Права начинают действовать сразу после сохранения", content });
+}
+
+export function brandingPage({ appName, session, custom = false, flash = "", error = "" }) {
+  const content = `${flash ? `<div class="alert alert-success" role="status">${escapeHtml(flash)}</div>` : ""}${error ? `<div class="alert alert-error" role="alert">${escapeHtml(error)}</div>` : ""}<section class="storage-panel branding-panel"><div class="panel-heading"><div><span class="section-label">Оформление</span><h2>Логотип сервиса</h2><p class="muted">Логотип отображается в левом верхнем углу. Поддерживаются PNG, JPEG и WebP до 2 МиБ.</p></div></div><div class="branding-preview"><img src="/brand-logo" alt="Текущий логотип"><span>${custom ? "Загружен пользовательский логотип" : "Используется стандартный логотип"}</span></div><form method="post" action="/branding/logo" enctype="multipart/form-data" class="admin-form"><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><label class="field"><span>Файл логотипа</span><input type="file" name="file" accept=".png,.jpg,.jpeg,.webp" required></label><button class="button primary" type="submit">Сохранить логотип</button></form></section>`;
+  return appFrame({ appName, session, activePath: "/branding", title: "Логотип", subtitle: "Оформление сервиса", content });
 }
 
 function formatMetric(metric) {
   if (metric.value === null) return "Нет данных";
   const value = Number.isInteger(metric.value) ? metric.value : Number(metric.value.toFixed(2));
   return `${value} ${metric.displayUnit}`;
+}
+
+function metricValueMarkup(value, displayUnit, { digits = null } = {}) {
+  if (value === null || value === undefined) return `<span class="metric-empty">Нет данных</span>`;
+  const formatted = digits === null
+    ? (Number.isInteger(value) ? value : Number(value.toFixed(2)))
+    : new Intl.NumberFormat("ru-RU", { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value);
+  return `<span class="metric-number">${escapeHtml(formatted)}</span><span class="metric-unit">${escapeHtml(displayUnit)}</span>`;
 }
 
 function formatComparison(metric, compareId) {
@@ -191,54 +219,113 @@ function formatDateTime(value) {
   return new Intl.DateTimeFormat("ru-RU", { dateStyle: "short", timeStyle: "short", timeZone: "Europe/Moscow" }).format(new Date(value));
 }
 
-function trendChart(metric) {
-  if (!metric.trend?.length) return `<p class="muted">Нет данных для динамики.</p>`;
-  const values = metric.trend.map((point) => Number(point.value));
+const MONTH_LABELS = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"];
+const MONTH_SHORT = ["Янв", "Фев", "Мар", "Апр", "Май", "Июн", "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек"];
+
+function displayedNumber(value) {
+  if (value === null || value === undefined) return "Нет данных";
+  return Number.isInteger(value) ? value : Number(value.toFixed(2));
+}
+
+export function vacancyStatusClass(status) {
+  const normalized = String(status || "").trim().toLocaleLowerCase("ru-RU");
+  if (normalized === "оффер") return "vacancy-status-offer";
+  if (normalized === "сб") return "vacancy-status-security";
+  if (normalized === "поиск") return "vacancy-status-search";
+  return "vacancy-status-other";
+}
+
+function headcountChart(metric, periodId) {
+  const trend = (metric?.trend || []).filter((point) => point.period_id.startsWith(periodId.slice(0, 4)) && point.period_id <= periodId);
+  if (!trend.length) return `<div class="chart-empty">Нет данных для графика</div>`;
+  const values = trend.map((point) => Number(point.value));
   const minimum = Math.min(...values);
   const maximum = Math.max(...values);
   const range = maximum - minimum || 1;
-  const coordinates = metric.trend.map((point, index) => {
-    const x = metric.trend.length === 1 ? 50 : 4 + (index / (metric.trend.length - 1)) * 92;
-    const y = 88 - ((Number(point.value) - minimum) / range) * 72;
-    return { ...point, x, y };
-  });
-  const line = coordinates.map((point) => `${point.x},${point.y}`).join(" ");
-  const points = coordinates.map((point) => `<button class="chart-point" type="button" style="--point-x:${point.x}%;--point-y:${point.y}%" aria-label="${escapeHtml(`${point.period_id}: ${point.value} ${metric.displayUnit}`)}"><span>${escapeHtml(point.period_id)} · ${escapeHtml(point.value)} ${escapeHtml(metric.displayUnit)}</span></button>`).join("");
-  return `<div class="trend-chart" role="img" aria-label="Динамика показателя ${escapeHtml(metric.label)}"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><polyline points="${line}"></polyline></svg>${points}</div>`;
+  const points = trend.map((point, index) => ({
+    ...point,
+    x: trend.length === 1 ? 50 : 5 + (index / (trend.length - 1)) * 90,
+    y: 82 - ((Number(point.value) - minimum) / range) * 62
+  }));
+  const line = points.map((point) => `${point.x},${point.y}`).join(" ");
+  const markers = points.map((point) => `<span class="dashboard-line-point" style="--point-x:${point.x}%;--point-y:${point.y}%"><strong>${escapeHtml(displayedNumber(point.value))}</strong></span>`).join("");
+  const months = points.map((point) => `<small class="dashboard-line-month" style="--point-x:${point.x}%">${escapeHtml(MONTH_SHORT[Number(point.period_id.slice(5)) - 1])}</small>`).join("");
+  return `<div class="dashboard-line-chart" role="img" aria-label="Численность персонала по месяцам"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><polyline points="${line}"></polyline></svg>${markers}${months}</div>`;
+}
+
+function movementChart(hiresMetric, dismissalsMetric, periodId) {
+  const year = periodId.slice(0, 4);
+  const limit = Number(periodId.slice(5));
+  const hires = new Map((hiresMetric?.trend || []).filter((point) => point.period_id.startsWith(year)).map((point) => [point.period_id, Number(point.value)]));
+  const dismissals = new Map((dismissalsMetric?.trend || []).filter((point) => point.period_id.startsWith(year)).map((point) => [point.period_id, Number(point.value)]));
+  const rows = Array.from({ length: limit }, (_, index) => {
+    const id = `${year}-${String(index + 1).padStart(2, "0")}`;
+    return { id, month: MONTH_SHORT[index], hires: hires.get(id) ?? null, dismissals: dismissals.get(id) ?? null };
+  }).filter((item) => item.hires !== null || item.dismissals !== null);
+  if (!rows.length) return `<div class="chart-empty">Нет данных для графика</div>`;
+  const maximum = Math.max(1, ...rows.flatMap((item) => [item.hires || 0, item.dismissals || 0]));
+  return `<div class="movement-chart" role="img" aria-label="Приёмы и увольнения по месяцам">${rows.map((item) => `<div class="movement-month"><div class="movement-bars"><span class="movement-bar hires" style="--bar-height:${((item.hires || 0) / maximum) * 100}%"><strong>${escapeHtml(item.hires ?? "—")}</strong></span><span class="movement-bar dismissals" style="--bar-height:${((item.dismissals || 0) / maximum) * 100}%"><strong>${escapeHtml(item.dismissals ?? "—")}</strong></span></div><small>${escapeHtml(item.month)}</small></div>`).join("")}</div>`;
+}
+
+function terminationReasonsSection(summary, periodId) {
+  const total = summary?.total || 0;
+  const heading = `<div class="panel-heading"><div><span class="section-label">Увольнения</span><h2>Причины увольнений</h2></div><span class="muted">Январь — ${escapeHtml(MONTH_LABELS[Number(periodId.slice(5)) - 1].toLocaleLowerCase("ru-RU"))}: ${escapeHtml(total)} чел.</span></div>`;
+  if (!total) return `<section class="dashboard-panel termination-reasons">${heading}<p class="muted">За выбранный период данных о причинах увольнений нет.</p></section>`;
+  const maximum = Math.max(1, ...summary.reasons.map((item) => item.total));
+  const tenure = `<aside class="termination-tenure"><h3>Группы стажа</h3>${summary.tenureGroups.map((item, index) => `<div><span class="tenure-swatch tenure-${index % 5}"></span><span>${escapeHtml(item.name)}</span><strong>${escapeHtml(item.count)}</strong></div>`).join("")}</aside>`;
+  const chart = `<div class="termination-chart" role="img" aria-label="Количество увольнений по причинам и группам стажа">${summary.reasons.map((item) => `<div class="termination-reason-row"><span class="termination-reason-label">${escapeHtml(item.reason)}</span><div class="termination-reason-value"><div class="termination-reason-track">${item.groups.map((group, index) => group.count ? `<span class="termination-segment tenure-${index % 5}" style="--segment-width:${(group.count / maximum) * 100}%" title="${escapeHtml(group.name)}: ${escapeHtml(group.count)}"></span>` : "").join("")}</div><strong>${escapeHtml(item.total)}</strong></div></div>`).join("")}</div>`;
+  return `<section class="dashboard-panel termination-reasons">${heading}<div class="termination-layout">${tenure}${chart}</div></section>`;
 }
 
 export function dashboardPage({ appName, session, dashboard, departments, directorOverview = null, error = "", flash = "" }) {
-  const cards = dashboard.metrics.map((metric) => `<article class="metric-card"><span>${escapeHtml(metric.label)}</span><strong>${escapeHtml(formatMetric(metric))}</strong><small>${escapeHtml(formatComparison(metric, dashboard.compareId))}</small><small>Обновлено: ${escapeHtml(formatDateTime(metric.publishedAt))}</small></article>`).join("");
+  const metricMap = new Map(dashboard.metrics.map((metric) => [metric.code, metric]));
+  const yearToDateMap = new Map((dashboard.yearToDateMetrics || []).map((metric) => [metric.code, metric]));
+  const vacancyMetric = metricMap.get("vacancies");
+  const vacancyFallback = vacancyMetric?.value === null ? dashboard.vacancySnapshot : null;
+  const vacancyValue = vacancyFallback?.count ?? vacancyMetric?.value ?? null;
+  const headcount = metricMap.get("headcount");
+  const growth = metricMap.get("growth");
+  const hires = metricMap.get("hires");
+  const dismissals = metricMap.get("dismissals");
+  const turnover = metricMap.get("turnover");
+  const turnoverPlan = metricMap.get("turnover_plan");
+  const staffing = metricMap.get("staffing");
+  const staffingPlan = metricMap.get("staffing_plan");
+  const probation = metricMap.get("probation");
+  const ytdHires = yearToDateMap.get("hires");
+  const ytdDismissals = yearToDateMap.get("dismissals");
+  const ytdTurnover = yearToDateMap.get("turnover");
   const scopeOptions = departments.map((department) => `<option value="${escapeHtml(department.code)}" ${department.code === dashboard.scopeCode ? "selected" : ""}>${escapeHtml(department.name)}</option>`).join("");
-  const filters = `<form method="get" action="/dashboard" class="filter-form" data-loading-form>${session.role === "MANAGER" ? `<input type="hidden" name="department" value="${escapeHtml(session.department_code)}">` : `<label class="field"><span>Разрез</span><select name="department">${scopeOptions}</select></label>`}<label class="field"><span>Тип периода</span><select name="periodType"><option value="MONTH" ${dashboard.periodType === "MONTH" ? "selected" : ""}>Месяц</option><option value="YEAR" ${dashboard.periodType === "YEAR" ? "selected" : ""}>Год</option></select></label><label class="field"><span>Период</span><input name="period" value="${escapeHtml(dashboard.periodId)}" inputmode="numeric" required></label><label class="field"><span>Сравнить с</span><input name="compare" value="${escapeHtml(dashboard.compareId)}" inputmode="numeric"></label><button class="button primary" type="submit">Показать</button><span class="loading-status" role="status" hidden>Загружаем данные…</span></form>`;
-  const vacancyRows = dashboard.vacancies.map((vacancy) => `<tr><td>${escapeHtml(vacancy.vacancy_id)}</td><td>${escapeHtml(vacancy.status)}</td><td>${escapeHtml(vacancy.opened_on)}</td><td>${escapeHtml(vacancy.planned_close_on)}</td><td>${escapeHtml(vacancy.actual_close_on || "—")}</td></tr>`).join("");
-  const charts = dashboard.metrics.map((metric) => `<article class="analytics-card"><div><span class="section-label">${escapeHtml(metric.label)}</span><h3>${escapeHtml(metric.displayUnit)}</h3></div>${trendChart(metric)}</article>`).join("");
+  const selectedMonth = Number(dashboard.periodId.slice(5));
+  const selectedYear = dashboard.periodId.slice(0, 4);
+  const years = [...new Set([selectedYear, ...(dashboard.availableYears || []), ...dashboard.metrics.flatMap((metric) => (metric.trend || []).map((point) => point.period_id.slice(0, 4)))])].filter((year) => /^\d{4}$/u.test(year)).sort().reverse();
+  const sessionDepartmentCodes = session.department_codes?.length ? session.department_codes : [session.department_code || "COMPANY"];
+  const restrictedScope = !sessionDepartmentCodes.includes("COMPANY") && sessionDepartmentCodes.length === 1;
+  const filters = `<div class="dashboard-filter-logo">${logo(appName, true)}</div><form method="get" action="/dashboard" class="dashboard-filter-form" data-loading-form><h2>Период</h2><label class="field"><span>Месяц</span><select name="month">${MONTH_LABELS.map((month, index) => `<option value="${String(index + 1).padStart(2, "0")}" ${index + 1 === selectedMonth ? "selected" : ""}>${escapeHtml(month)}</option>`).join("")}</select></label><label class="field"><span>Год</span><select name="year">${years.map((year) => `<option value="${escapeHtml(year)}" ${year === selectedYear ? "selected" : ""}>${escapeHtml(year)}</option>`).join("")}</select></label><div class="dashboard-filter-divider"></div><h2>Подразделение</h2>${restrictedScope ? `<input type="hidden" name="department" value="${escapeHtml(sessionDepartmentCodes[0])}"><div class="filter-static">${escapeHtml(departments.find((item) => item.code === sessionDepartmentCodes[0])?.name || sessionDepartmentCodes[0])}</div>` : `<label class="field"><span>Разрез</span><select name="department">${scopeOptions}</select></label>`}<button class="button primary" type="submit">Показать</button><span class="loading-status" role="status" hidden>Загружаем данные…</span></form>`;
+  const vacancySnapshot = dashboard.vacancySnapshot;
   const hasValues = dashboard.metrics.some((metric) => metric.value !== null);
-  const planningLink = dashboard.periodType === "MONTH" ? `<a class="button secondary" href="/planning?month=${encodeURIComponent(dashboard.periodId)}">Перейти к планированию</a>` : "";
-  const directorSection = directorOverview ? (() => {
-    const metricHeaders = directorOverview.company.metrics.map((metric) => `<th>${escapeHtml(metric.label)}</th>`).join("");
-    const rows = directorOverview.departments.map((department) => `<tr><td><a href="/dashboard?department=${encodeURIComponent(department.code)}&periodType=${encodeURIComponent(dashboard.periodType)}&period=${encodeURIComponent(dashboard.periodId)}&compare=${encodeURIComponent(dashboard.compareId)}"><strong>${escapeHtml(department.name)}</strong><span>${escapeHtml(department.code)}</span></a></td>${department.dashboard.metrics.map((metric) => `<td>${escapeHtml(formatMetric(metric))}<span>${escapeHtml(formatComparison(metric, dashboard.compareId))}</span></td>`).join("")}</tr>`).join("");
-    const missing = directorOverview.hasCompanySummary ? "" : `<div class="alert alert-warning" role="status"><strong>Нет готовой сводки компании</strong><span>Подразделения показаны отдельно. Итог компании не рассчитывается из их значений.</span></div>`;
-    return `${missing}<section class="storage-panel director-overview"><div class="panel-heading"><div><span class="section-label">Разрез компании</span><h2>Подразделения за выбранный период</h2><p class="muted">Сводка компании поступает готовой и не складывается из строк подразделений.</p></div><a class="button secondary" href="/planning">Состояние планов</a></div><div class="table-scroll"><table><thead><tr><th>Подразделение</th>${metricHeaders}</tr></thead><tbody>${rows}</tbody></table></div></section>`;
-  })() : "";
-  const content = `${flash ? `<div class="alert alert-success" role="status">${escapeHtml(flash)}</div>` : ""}${error ? `<div class="alert alert-error" role="alert"><strong>Не удалось обновить данные</strong><span>${escapeHtml(error)}</span><a href="/dashboard" class="button secondary">Повторить</a></div>` : ""}<section class="storage-panel">${filters}</section>${hasValues ? `<section class="metrics-grid">${cards}</section><section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Динамика</span><h2>История опубликованных значений</h2></div><span class="muted">Данные на ${escapeHtml(formatDateTime(dashboard.updatedAt))}</span></div><div class="analytics-grid">${charts}</div></section>` : `<section class="empty-state"><h2>Нет данных за выбранный период</h2><p>Выберите другой период или дождитесь публикации HR.</p></section>`}${directorSection}<section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Вакансии</span><h2>Снимок за выбранный месяц</h2></div>${planningLink}</div>${dashboard.periodType !== "MONTH" ? `<p class="muted">Реестр доступен только для месяца.</p>` : vacancyRows ? `<div class="table-scroll vacancy-table"><table><thead><tr><th>ID</th><th>Статус</th><th>Дата открытия</th><th>План закрытия</th><th>Факт закрытия</th></tr></thead><tbody>${vacancyRows}</tbody></table></div>` : `<p class="muted">Нет данных за выбранный месяц. Готовое количество вакансий остаётся в карточке выше.</p>`}</section>`;
-  const scopeLabel = dashboard.scopeCode === "COMPANY" ? "Вся компания" : departments.find((item) => item.code === dashboard.scopeCode)?.name || dashboard.scopeCode;
-  return appFrame({ appName, session, activePath: "/dashboard", title: "Дашборд персонала", subtitle: `${scopeLabel} · ${dashboard.periodId}`, content, stageLabel: session.role === "MANAGER" ? "Этап 6 · Рабочее место руководителя" : session.role === "DIRECTOR" ? "Этап 7 · Сводка исполнительного директора" : "Этап 5 · Сквозной сценарий" });
-}
-
-export function planningPage({ appName, session, plans, flash = "", error = "", nextMonth, draft = {} }) {
-  const stateLabels = { DRAFT: "Черновик", PENDING_CONFIRMATION: "Ожидает подтверждения", CONFIRMED: "Подтверждён" };
-  const rows = plans.map((plan) => {
-    const canEdit = session.role === "MANAGER" && plan.department_code === session.department_code && plan.month > new Date().toISOString().slice(0, 7);
-    const attempted = draft.month === plan.month && draft.departmentCode === plan.department_code ? draft.plannedHeadcount : plan.planned_headcount;
-    const actions = canEdit ? `<div class="row-actions"><details class="edit-plan" ${draft.month === plan.month ? "open" : ""}><summary class="button secondary">Изменить план</summary><form method="post" action="/planning/save" data-loading-form><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><input type="hidden" name="departmentCode" value="${escapeHtml(plan.department_code)}"><input type="hidden" name="month" value="${escapeHtml(plan.month)}"><input type="hidden" name="expectedVersion" value="${plan.version}"><label class="field"><span>Плановая численность</span><input class="compact-input" name="plannedHeadcount" type="number" min="0" value="${escapeHtml(attempted)}" required></label><button class="button secondary" type="submit">Сохранить</button></form></details>${plan.state !== "CONFIRMED" ? `<form method="post" action="/planning/${encodeURIComponent(plan.id)}/confirm" data-loading-form><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><input type="hidden" name="expectedVersion" value="${plan.version}"><button class="button primary" type="submit">Подтвердить</button></form>` : ""}</div>` : "Только просмотр";
-    return `<tr><td><strong>${escapeHtml(plan.department_code)}</strong><span>${escapeHtml(plan.month)}</span></td><td><a href="/dashboard?department=${encodeURIComponent(plan.department_code)}&period=${encodeURIComponent(plan.month)}">${plan.actual_headcount === null ? "Нет данных" : escapeHtml(plan.actual_headcount)}</a></td><td>${escapeHtml(plan.planned_headcount)}</td><td>${plan.actual_headcount === null ? "Нет данных" : escapeHtml(plan.actual_headcount - plan.planned_headcount)}</td><td>${plan.vacancies === null ? "Нет данных" : escapeHtml(plan.vacancies)}</td><td>${plan.staffing === null ? "Нет данных" : `${escapeHtml(plan.staffing)} %`}</td><td>${plan.dismissals === null ? "Нет данных" : escapeHtml(plan.dismissals)}</td><td><span class="status-pill">${escapeHtml(stateLabels[plan.state] || plan.state)}</span>${plan.confirmed_at ? `<span>${escapeHtml(formatDateTime(plan.confirmed_at))}</span>` : ""}</td><td>${actions}</td></tr>`;
-  }).join("");
-  const hasNextPlan = plans.some((plan) => plan.department_code === session.department_code && plan.month === nextMonth);
-  const newPlan = session.role === "MANAGER" && !hasNextPlan ? `<section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Следующий месяц</span><h2>План ещё не задан</h2></div></div><p class="muted">Введите плановую численность подразделения.</p><form method="post" action="/planning/save" class="admin-form" data-loading-form><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><input type="hidden" name="departmentCode" value="${escapeHtml(session.department_code)}"><input type="hidden" name="expectedVersion" value="0"><label class="field"><span>Месяц</span><input name="month" type="month" value="${escapeHtml(draft.month || nextMonth)}" required></label><label class="field"><span>Плановая численность</span><input name="plannedHeadcount" type="number" min="0" value="${escapeHtml(draft.plannedHeadcount || "")}" required></label><button class="button primary" type="submit">Сохранить план</button></form></section>` : "";
-  const directorSummary = session.role === "DIRECTOR" ? `<section class="summary-grid plan-summary"><article><span>Всего планов</span><strong>${plans.length}</strong></article><article><span>Подтверждены</span><strong>${plans.filter((plan) => plan.state === "CONFIRMED").length}</strong></article><article><span>Ожидают подтверждения</span><strong>${plans.filter((plan) => plan.state === "PENDING_CONFIRMATION").length}</strong></article><article><span>Режим</span><strong class="summary-word">Только просмотр</strong></article></section>` : "";
-  const content = `${flash ? `<div class="alert alert-success" role="status">${escapeHtml(flash)}</div>` : ""}${error ? `<div class="alert alert-error" role="alert"><strong>План не сохранён</strong><span>${escapeHtml(error)}</span><span>Последнее сохранённое значение осталось без изменений.</span></div>` : ""}${directorSummary}${newPlan}<section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Планы подразделений</span><h2>План, факт и подтверждение</h2></div></div>${rows ? `<div class="table-scroll planning-table"><table><thead><tr><th>Подразделение и месяц</th><th>Факт</th><th>План</th><th>Отклонение</th><th>Вакансии</th><th>Укомплектованность</th><th>Увольнения</th><th>Состояние</th><th>Действия</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<div class="empty-state"><h3>План ещё не задан</h3><p>Данные появятся после сохранения первого будущего плана.</p></div>`}</section>`;
-  return appFrame({ appName, session, activePath: "/planning", title: "Планирование персонала", subtitle: session.role === "MANAGER" ? `Подразделение ${session.department_code}` : "Состояние планов подразделений", content, stageLabel: session.role === "MANAGER" ? "Этап 6 · Рабочее место руководителя" : session.role === "DIRECTOR" ? "Этап 7 · Сводка исполнительного директора" : "Этап 5 · Сквозной сценарий" });
+  const groups = new Map();
+  for (const vacancy of vacancySnapshot?.vacancies || []) {
+    const department = vacancy.department_name || vacancy.department_code;
+    if (!groups.has(department)) groups.set(department, []);
+    groups.get(department).push(vacancy);
+  }
+  const vacancyGroups = [...groups.entries()].map(([department, vacancies]) => `<section class="vacancy-group"><h3>${escapeHtml(department)}</h3><div class="table-scroll vacancy-table"><table><thead><tr><th>Вакансия</th><th>Статус</th><th>Дата открытия</th><th>План закрытия</th></tr></thead><tbody>${vacancies.map((vacancy) => `<tr class="${vacancyStatusClass(vacancy.status)}"><td><strong>${escapeHtml(vacancy.title || "Название не указано")}</strong></td><td>${escapeHtml(vacancy.status)}</td><td>${escapeHtml(vacancy.opened_on)}</td><td>${escapeHtml(vacancy.planned_close_on)}</td></tr>`).join("")}</tbody></table></div></section>`).join("");
+  const balance = hires?.value !== null && dismissals?.value !== null ? hires.value - dismissals.value : null;
+  const formatTurnoverPlan = (value) => value === null || value === undefined ? "Нет данных" : `${escapeHtml(new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 0 }).format(value))}%`;
+  const benchmarkCards = (value, fact, { higherIsBetter = false } = {}) => { const available = value !== null && value !== undefined && fact !== null && fact !== undefined; const delta = available ? Number(fact) - Number(value) : null; const favorable = delta !== null && (higherIsBetter ? delta >= 0 : delta <= 0); const deltaText = delta === null ? "Нет данных" : `${delta > 0 ? "+" : ""}${new Intl.NumberFormat("ru-RU", { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(delta)}`; return `<div class="turnover-benchmarks"><aside class="turnover-plan"><small>План</small><strong>${formatTurnoverPlan(value)}</strong></aside><aside class="turnover-deviation ${delta === null ? "neutral" : favorable ? "favorable" : "unfavorable"}"><small>Откл.</small><strong>${escapeHtml(deltaText)}</strong></aside></div>`; };
+  const kpis = `<section class="dashboard-kpis"><article class="dashboard-kpi headcount-kpi blue"><span>Численность на конец месяца</span><div class="headcount-value">${metricValueMarkup(headcount?.value, "чел.")}<aside class="${growth?.value < 0 ? "negative" : ""}"><small>Прирост с начала года</small><div class="growth-value"><strong>${growth?.value > 0 ? "+" : ""}${escapeHtml(displayedNumber(growth?.value))}</strong><small>чел.</small></div></aside></div></article><article class="dashboard-kpi green"><span>Принято с начала года</span><strong>${metricValueMarkup(ytdHires?.value, "чел.")}</strong></article><article class="dashboard-kpi gray"><span>Уволено с начала года</span><strong>${metricValueMarkup(ytdDismissals?.value, "чел.")}</strong></article><article class="dashboard-kpi gray turnover-kpi"><span>Текучесть за месяц</span><div class="turnover-value"><strong class="turnover-current">${metricValueMarkup(turnover?.value, "%", { digits: 1 })}</strong>${benchmarkCards(turnoverPlan?.value, turnover?.value)}</div></article><article class="dashboard-kpi gray turnover-kpi"><span>Текучесть с начала года</span><div class="turnover-value"><strong class="turnover-current">${metricValueMarkup(ytdTurnover?.value, "%", { digits: 1 })}</strong>${benchmarkCards(dashboard.turnoverPlanYtd, ytdTurnover?.value)}</div></article></section>`;
+  const movementSummary = `<article class="dashboard-total movement-summary"><h2>${escapeHtml(MONTH_LABELS[selectedMonth - 1])}: движение персонала</h2><div><span class="green"><strong>${escapeHtml(displayedNumber(hires?.value))}</strong><small>Принято</small></span><span class="gray"><strong>${escapeHtml(displayedNumber(dismissals?.value))}</strong><small>Уволено</small></span><span class="${balance < 0 ? "negative" : "blue"}"><strong>${balance > 0 ? "+" : ""}${escapeHtml(displayedNumber(balance))}</strong><small>Баланс</small></span></div></article>`;
+  const totals = `<section class="dashboard-totals">${movementSummary}<article class="dashboard-total blue staffing-total"><span>Укомплектованность</span><div class="staffing-values"><strong>${metricValueMarkup(staffing?.value, "%", { digits: 1 })}</strong>${benchmarkCards(staffingPlan?.value, staffing?.value, { higherIsBetter: true })}</div></article><article class="dashboard-total gray metric-total"><span>Количество вакансий</span><strong>${metricValueMarkup(vacancyValue, "шт.")}</strong></article><article class="dashboard-total yellow metric-total"><span>Количество сотрудников на ИС</span><strong>${metricValueMarkup(probation?.value, "чел.")}</strong></article></section>`;
+  const analysis = `<section class="dashboard-analysis"><article class="dashboard-panel headcount-panel"><h2>Численность персонала по месяцам, чел.</h2>${headcountChart(headcount, dashboard.periodId)}</article><article class="dashboard-panel movement-panel"><h2>Приёмы и увольнения по месяцам, чел.</h2><div class="chart-legend"><span class="hires">Приёмы</span><span class="dismissals">Увольнения</span></div>${movementChart(hires, dismissals, dashboard.periodId)}</article></section>`;
+  const vacancies = `<section class="dashboard-panel vacancy-register"><div class="panel-heading"><div><span class="section-label">Вакансии</span><h2>Список по подразделениям</h2></div><span class="muted">${vacancySnapshot ? `Снимок за ${escapeHtml(vacancySnapshot.periodId)}` : "Снимок не опубликован"}</span></div>${!vacancySnapshot ? `<p class="muted">Снимок вакансий ещё не опубликован.</p>` : vacancyGroups || `<p class="muted">Открытых вакансий нет.</p>`}</section>`;
+  const terminationReasons = terminationReasonsSection(dashboard.terminationReasons, dashboard.periodId);
+  const scopeLabel = dashboard.scopeCode === "COMPANY" ? "Компания" : departments.find((item) => item.code === dashboard.scopeCode)?.name || dashboard.scopeCode;
+  const periodLabel = `Период: январь — ${MONTH_LABELS[selectedMonth - 1].toLocaleLowerCase("ru-RU")} ${selectedYear} · ${scopeLabel}`;
+  const dashboardHeading = `<header class="dashboard-heading"><h1>HR аналитика</h1><p>${escapeHtml(periodLabel)}</p></header>`;
+  const main = hasValues ? `${dashboardHeading}${kpis}${totals}${analysis}${terminationReasons}${vacancies}` : `${dashboardHeading}<section class="empty-state"><h2>Нет данных за выбранный период</h2><p>Выберите другой период или дождитесь публикации HR.</p></section>${terminationReasons}${vacancies}`;
+  const content = `${flash ? `<div class="alert alert-success" role="status">${escapeHtml(flash)}</div>` : ""}${error ? `<div class="alert alert-error" role="alert"><strong>Не удалось обновить данные</strong><span>${escapeHtml(error)}</span><a href="/dashboard" class="button secondary">Повторить</a></div>` : ""}<div class="dashboard-layout"><aside class="dashboard-filter-panel">${filters}</aside><div class="dashboard-content">${main}</div></div>`;
+  return appFrame({ appName, session, activePath: "/dashboard", title: "HR аналитика", subtitle: periodLabel, content, sidebarLogo: false, headerIntro: false });
 }
 
 export function errorPage({ appName, statusCode, title, message, requestId, signedIn = false, actionHref = "", actionLabel = "" }) {
@@ -250,6 +337,7 @@ export function errorPage({ appName, statusCode, title, message, requestId, sign
 
 export function homePath(session) {
   if (session.role === "HR") return "/users";
-  if (session.role === "DIRECTOR") return "/dashboard?scope=company";
-  return `/dashboard?department=${encodeURIComponent(session.department_code)}`;
+  const departmentCodes = session.department_codes?.length ? session.department_codes : [session.department_code || "COMPANY"];
+  if (departmentCodes.includes("COMPANY")) return "/dashboard?department=COMPANY";
+  return `/dashboard?department=${encodeURIComponent(departmentCodes[0])}`;
 }

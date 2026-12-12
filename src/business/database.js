@@ -59,6 +59,7 @@ const MIGRATION = `
     id TEXT PRIMARY KEY,
     version_id TEXT NOT NULL REFERENCES upload_versions(id) ON DELETE RESTRICT,
     vacancy_id TEXT NOT NULL,
+    title TEXT,
     department_code TEXT NOT NULL,
     snapshot_month TEXT NOT NULL,
     opened_on TEXT NOT NULL,
@@ -69,6 +70,29 @@ const MIGRATION = `
     UNIQUE (version_id, vacancy_id, snapshot_month)
   );
   CREATE INDEX IF NOT EXISTS vacancy_period_idx ON vacancy_snapshots(department_code, snapshot_month);
+  CREATE TABLE IF NOT EXISTS termination_reason_imports (
+    id TEXT PRIMARY KEY,
+    checksum_sha256 TEXT NOT NULL UNIQUE,
+    original_filename TEXT NOT NULL,
+    reporting_year TEXT NOT NULL,
+    row_count INTEGER NOT NULL CHECK (row_count > 0),
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    replaces_import_id TEXT,
+    correction_reason TEXT
+  );
+  CREATE TABLE IF NOT EXISTS termination_reasons (
+    id TEXT PRIMARY KEY,
+    import_id TEXT NOT NULL REFERENCES termination_reason_imports(id) ON DELETE RESTRICT,
+    source_row INTEGER NOT NULL CHECK (source_row > 1),
+    period_id TEXT NOT NULL,
+    department_code TEXT NOT NULL,
+    tenure_group TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (import_id, source_row)
+  );
+  CREATE INDEX IF NOT EXISTS termination_reason_period_idx ON termination_reasons(import_id, department_code, period_id);
   CREATE TABLE IF NOT EXISTS plans (
     id TEXT PRIMARY KEY,
     department_code TEXT NOT NULL,
@@ -108,8 +132,23 @@ export function openBusinessDatabase(databasePath, { now = () => new Date() } = 
   database.exec("BEGIN IMMEDIATE");
   try {
     database.exec(MIGRATION);
+    const vacancyColumns = database.prepare("PRAGMA table_info(vacancy_snapshots)").all();
+    if (!vacancyColumns.some((column) => column.name === "title")) {
+      database.exec("ALTER TABLE vacancy_snapshots ADD COLUMN title TEXT");
+    }
+    const terminationImportColumns = database.prepare("PRAGMA table_info(termination_reason_imports)").all();
+    if (!terminationImportColumns.some((column) => column.name === "replaces_import_id")) {
+      database.exec("ALTER TABLE termination_reason_imports ADD COLUMN replaces_import_id TEXT");
+    }
+    if (!terminationImportColumns.some((column) => column.name === "correction_reason")) {
+      database.exec("ALTER TABLE termination_reason_imports ADD COLUMN correction_reason TEXT");
+    }
     database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (1, ?)").run(now().toISOString());
     database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (2, ?)").run(now().toISOString());
+    database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (3, ?)").run(now().toISOString());
+    database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (4, ?)").run(now().toISOString());
+    database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (5, ?)").run(now().toISOString());
+    database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (6, ?)").run(now().toISOString());
     database.prepare("INSERT OR IGNORE INTO departments (code, name) VALUES ('A', 'Подразделение A'), ('B', 'Подразделение B'), ('COMPANY', 'Компания')").run();
     database.exec("COMMIT");
   } catch (error) {
