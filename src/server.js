@@ -51,16 +51,19 @@ export async function start({ envPath = ".env", processEnv = process.env, output
     const auth = createAuthService(database, { sessionIdleMinutes: config.sessionIdleMinutes });
     const admin = createAdminService(database);
     const userRetention = admin.anonymizeExpiredArchivedUsers();
+    const adminAuditRetention = admin.cleanupExpiredAudit();
     userRetentionTimer = setInterval(() => {
       try {
         const result = admin.anonymizeExpiredArchivedUsers();
+        const auditResult = admin.cleanupExpiredAudit();
         if (result.anonymizedCount) logger.info("archived_users_anonymized", "Архивные пользователи обезличены", { anonymizedCount: result.anonymizedCount });
+        if (auditResult.removedCount) logger.info("admin_audit_rotated", "Старые записи административного аудита удалены", { removedCount: auditResult.removedCount });
       } catch (error) {
         logger.error("archived_user_cleanup_failed", "Не удалось обезличить архивных пользователей", { errorName: error.name, errorCode: error.code });
       }
     }, 24 * 60 * 60 * 1000);
     userRetentionTimer.unref?.();
-    logger.info("auth_database_ready", "База авторизации готова", { migrations: 4, seedEnabled: config.seedTestUsers, anonymizedCount: userRetention.anonymizedCount });
+    logger.info("auth_database_ready", "База авторизации готова", { migrations: 4, seedEnabled: config.seedTestUsers, anonymizedCount: userRetention.anonymizedCount, removedCount: adminAuditRetention.removedCount });
     businessDatabase = openBusinessDatabase(config.businessDatabasePath);
     const businessStorage = createBusinessStorage(businessDatabase, {
       storageRoot: config.fileStoragePath,

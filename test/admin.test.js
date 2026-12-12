@@ -103,3 +103,19 @@ test("archived users are anonymized after 12 months without losing stable histor
     assert.ok(admin.getAudit().some((entry) => entry.action === "USER_ANONYMIZED" && entry.target_id === created.user.id));
   } finally { database.close(); }
 });
+
+test("administrative audit keeps 36 months and records its own rotation", () => {
+  const clock = { value: new Date("2022-01-10T09:00:00Z") };
+  const database = openAuthDatabase(":memory:", { seedTestUsers: true, now: () => new Date(clock.value) });
+  const admin = createAdminService(database, { now: () => new Date(clock.value) });
+  try {
+    admin.updateIdleMinutes("test-hr", 45);
+    clock.value = new Date("2024-12-31T09:00:00Z");
+    assert.equal(admin.cleanupExpiredAudit().removedCount, 0);
+    clock.value = new Date("2025-02-11T09:00:00Z");
+    assert.equal(admin.cleanupExpiredAudit().removedCount, 1);
+    const audit = admin.getAudit();
+    assert.deepEqual(audit.map((entry) => entry.action), ["AUDIT_ROTATED"]);
+    assert.equal(audit[0].details.retentionMonths, 36);
+  } finally { database.close(); }
+});

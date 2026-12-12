@@ -236,5 +236,22 @@ export function createAdminService(database, { now = () => new Date() } = {}) {
     return { anonymizedCount: users.length };
   }
 
-  return { listUsers, getUser, createUser, updateUser, archiveUser, restoreUser, resetPassword, requestRecovery, getNotifications, getAudit, updateIdleMinutes, getIdleMinutes, anonymizeExpiredArchivedUsers };
+  function cleanupExpiredAudit(actorId = "system") {
+    const cutoff = new Date(now());
+    cutoff.setUTCMonth(cutoff.getUTCMonth() - 36);
+    const expired = database.prepare("SELECT id FROM admin_audit WHERE created_at < ? ORDER BY created_at, id").all(cutoff.toISOString());
+    if (!expired.length) return { removedCount: 0, retentionMonths: 36 };
+    database.exec("BEGIN IMMEDIATE");
+    try {
+      database.prepare("DELETE FROM admin_audit WHERE created_at < ?").run(cutoff.toISOString());
+      audit(actorId, "AUDIT_ROTATED", null, { removedCount: expired.length, retentionMonths: 36 });
+      database.exec("COMMIT");
+    } catch (error) {
+      database.exec("ROLLBACK");
+      throw error;
+    }
+    return { removedCount: expired.length, retentionMonths: 36 };
+  }
+
+  return { listUsers, getUser, createUser, updateUser, archiveUser, restoreUser, resetPassword, requestRecovery, getNotifications, getAudit, updateIdleMinutes, getIdleMinutes, anonymizeExpiredArchivedUsers, cleanupExpiredAudit };
 }
