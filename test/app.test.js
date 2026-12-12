@@ -523,3 +523,37 @@ test("removed planning endpoints are unavailable to managers", async () => {
     assert.equal(confirm.status, 404);
   });
 });
+
+test("only HR can change retention settings and current published data cannot be deleted", async () => {
+  await withServer(async (baseUrl) => {
+    const loginAs = async (login, password) => fetch(`${baseUrl}/login`, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ login, password }) });
+    const managerLogin = await loginAs("manager.a.test", "Manager2026Pass");
+    const managerCookie = managerLogin.headers.get("set-cookie").split(";")[0];
+    const managerDenied = await fetch(`${baseUrl}/uploads/retention/settings`, { method: "POST", headers: { cookie: managerCookie } });
+    assert.equal(managerDenied.status, 403);
+
+    const hrLogin = await loginAs("hr.test", "HrSafe2026Pass");
+    const hrCookie = hrLogin.headers.get("set-cookie").split(";")[0];
+    const uploads = await fetch(`${baseUrl}/uploads`, { headers: { cookie: hrCookie } });
+    const uploadsHtml = await uploads.text();
+    const csrf = uploadsHtml.match(/name="csrf" value="([^"]+)"/u)?.[1];
+    assert.match(uploadsHtml, /Управляемая очистка/u);
+    assert.match(uploadsHtml, /Автоматически ничего не удаляется/u);
+
+    const update = await fetch(`${baseUrl}/uploads/retention/settings`, {
+      method: "POST", redirect: "manual", headers: { cookie: hrCookie, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ csrf, months: "12" })
+    });
+    assert.equal(update.status, 303);
+    const updated = await fetch(`${baseUrl}${update.headers.get("location")}`, { headers: { cookie: hrCookie } });
+    assert.match(await updated.text(), /value="12" required/u);
+
+    const protectedDelete = await fetch(`${baseUrl}/uploads/retention/delete`, {
+      method: "POST", redirect: "manual", headers: { cookie: hrCookie, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ csrf, kind: "UPLOAD_VERSION", id: "seed-director-history-v1", confirmation: "DELETE" })
+    });
+    assert.equal(protectedDelete.status, 303);
+    const protectedResult = await fetch(`${baseUrl}${protectedDelete.headers.get("location")}`, { headers: { cookie: hrCookie } });
+    assert.match(await protectedResult.text(), /последний опубликованный период/u);
+  });
+});

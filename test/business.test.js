@@ -157,6 +157,36 @@ test("published retention only lists old data and deletes it after explicit HR c
     assert.equal(context.database.prepare("SELECT COUNT(*) AS count FROM metric_values WHERE period_id = '2024-01'").get().count, 0);
     assert.throws(() => context.storage.deleteRetentionCandidate({ kind: "UPLOAD_VERSION", id: current.versionId, confirmation: "DELETE" }, { userId: "test-hr", role: "HR" }), (error) => error.code === "NOT_RETENTION_CANDIDATE");
     assert.ok(context.storage.getSummary({ userId: "test-hr", role: "HR" }).audit.some((entry) => entry.action === "PUBLISHED_DATA_DELETED"));
+
+    context.database.close();
+    context.database = openBusinessDatabase(context.databasePath, { now: () => new Date("2026-11-14T09:00:00Z") });
+    context.storage = createBusinessStorage(context.database, { storageRoot: context.storageRoot, maxFileBytes: 1024 * 1024, logger: silentLogger, now: () => new Date("2026-11-14T09:00:00Z") });
+    assert.equal(context.database.prepare("SELECT COUNT(*) AS count FROM upload_versions WHERE id = ?").get(old.versionId).count, 0);
+    assert.equal(context.database.prepare("SELECT COUNT(*) AS count FROM upload_versions WHERE id = ?").get(current.versionId).count, 1);
+    assert.equal(context.storage.verifyIntegrity().checkedFiles, 1);
+  } finally {
+    context.database.close();
+    await rm(context.directory, { recursive: true, force: true });
+  }
+});
+
+test("termination source remains downloadable after database restart", async () => {
+  const context = await fixture();
+  try {
+    const content = Buffer.from("synthetic termination source", "utf8");
+    const published = context.storage.importTerminationReasons({
+      filename: "synthetic-termination.xlsx",
+      content,
+      year: "2026",
+      createdBy: "test-hr",
+      records: [{ sourceRow: 2, periodId: "2026-01", departmentCode: "SALES", tenureGroup: "до 3 мес", reason: "Синтетическая причина" }]
+    });
+    context.database.close();
+    context.database = openBusinessDatabase(context.databasePath, { now: () => new Date("2026-11-14T09:00:00Z") });
+    context.storage = createBusinessStorage(context.database, { storageRoot: context.storageRoot, maxFileBytes: 1024 * 1024, logger: silentLogger, now: () => new Date("2026-11-14T09:00:00Z") });
+    const original = context.storage.readTerminationOriginal(published.importId, { userId: "test-hr", role: "HR" });
+    assert.deepEqual(original.content, content);
+    assert.throws(() => context.storage.readTerminationOriginal(published.importId, { userId: "test-director", role: "DIRECTOR" }), (error) => error.code === "ACCESS_DENIED");
   } finally {
     context.database.close();
     await rm(context.directory, { recursive: true, force: true });
