@@ -36,6 +36,8 @@ backups/
 
 # Logs and local system files
 logs/
+outputs/
+*.inspect.ndjson
 *.log
 *.log.*
 coverage/
