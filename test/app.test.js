@@ -404,6 +404,9 @@ test("three roles can use the dashboard while planning remains unavailable", asy
     assert.match(dashboardHtml, /Период: январь — сентябрь 2026/u);
     assert.match(dashboardHtml, /name="month"/u);
     assert.match(dashboardHtml, /name="year"/u);
+    assert.match(dashboardHtml, /name="periodType"/u);
+    assert.match(dashboardHtml, /name="compare"/u);
+    assert.match(dashboardHtml, /Сентябрь 2026 и Август 2026/u);
     assert.match(dashboardHtml, /Численность на конец месяца/u);
     assert.match(dashboardHtml, /Приёмы и увольнения по месяцам/u);
     assert.match(dashboardHtml, /class="dashboard-line-chart"/u);
@@ -422,7 +425,7 @@ test("three roles can use the dashboard while planning remains unavailable", asy
     assert.match(dashboardHtml, /Прирост с начала года[\s\S]*?<div class="growth-value"><strong>\+4<\/strong><small>чел\.<\/small>/u);
     assert.match(dashboardHtml, /Укомплектованность[\s\S]*?97,0<\/span><span class="metric-unit">%[\s\S]*?<small>План<\/small><strong>Нет данных<\/strong>[\s\S]*?<small>Откл\.<\/small><strong>Нет данных<\/strong>/u);
     assert.match(dashboardHtml, /class="turnover-deviation neutral"><small>Откл\.<\/small><strong>Нет данных<\/strong>/u);
-    assert.doesNotMatch(dashboardHtml, /п\. п\./u);
+    assert.match(dashboardHtml, /п\. п\./u);
     assert.doesNotMatch(dashboardHtml, /class="brand"[^>]*>[\s\S]*?<span>Аналитика по движению сотрудников<\/span>/u);
     assert.ok(dashboardHtml.indexOf('class="dashboard-totals"') < dashboardHtml.indexOf('class="dashboard-analysis"'));
     assert.ok(dashboardHtml.indexOf('class="termination-reasons"') < dashboardHtml.indexOf('class="dashboard-panel vacancy-register"'));
@@ -439,6 +442,8 @@ test("three roles can use the dashboard while planning remains unavailable", asy
     const clientScript = await fetch(`${baseUrl}/auth.js`);
     const clientScriptText = await clientScript.text();
     assert.match(clientScriptText, /hr-analytics-sidebar-collapsed/u);
+    assert.match(clientScriptText, /select\[name="periodType"\]/u);
+    assert.match(clientScriptText, /comparison\.value = ""/u);
     assert.match(stylesheetText, /\.dashboard-kpi\.green/u);
     assert.match(stylesheetText, /\.dashboard-kpi\.blue/u);
     assert.match(stylesheetText, /\.dashboard-total\.yellow/u);
@@ -478,6 +483,20 @@ test("three roles can use the dashboard while planning remains unavailable", asy
     assert.match(directorDashboardHtml, /Период: январь — сентябрь 2026 · Компания/u);
     assert.match(directorDashboardHtml, /Подразделение A/u);
     assert.match(directorDashboardHtml, /Подразделение B/u);
+    assert.match(directorDashboardHtml, /Сводка исполнительного директора/u);
+    assert.match(directorDashboardHtml, /Компания и подразделения/u);
+
+    const annualDashboard = await fetch(`${baseUrl}/dashboard?department=COMPANY&periodType=YEAR&year=2026&compare=2025`, { headers: { cookie: directorCookie } });
+    assert.equal(annualDashboard.status, 200);
+    const annualHtml = await annualDashboard.text();
+    assert.match(annualHtml, /<option value="YEAR" selected>Год<\/option>/u);
+    assert.doesNotMatch(annualHtml, /name="month"/u);
+    assert.match(annualHtml, /Период: 2026 год · Компания/u);
+    assert.match(annualHtml, /Численность на конец года/u);
+    assert.match(annualHtml, /Принято за год/u);
+    assert.match(annualHtml, /Численность персонала по годам/u);
+    assert.match(annualHtml, /2026 год и 2025 год/u);
+    assert.match(annualHtml, /Сводка исполнительного директора/u);
 
     const missingComparison = await fetch(`${baseUrl}/dashboard?period=2026-09&compare=2024-09`, { headers: { cookie: directorCookie } });
     assert.match(await missingComparison.text(), /Нет данных/u);

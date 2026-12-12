@@ -241,7 +241,7 @@ function metricValueMarkup(value, displayUnit, { digits = null } = {}) {
 
 function formatComparison(metric, compareId) {
   if (!compareId) return "Сравнение не выбрано";
-  if (metric.compareValue === null) return "Нет данных";
+  if (metric.value === null || metric.compareValue === null || metric.delta === null) return "Нет данных";
   return `${metric.delta > 0 ? "+" : ""}${Number(metric.delta.toFixed(2))} ${metric.code === "turnover" || metric.code === "staffing" ? "п. п." : metric.displayUnit}`;
 }
 
@@ -308,6 +308,50 @@ function terminationReasonsSection(summary, periodId) {
   return `<section class="dashboard-panel termination-reasons">${heading}<div class="termination-layout">${tenure}${chart}</div></section>`;
 }
 
+function periodName(periodType, periodId) {
+  if (periodType === "YEAR") return `${periodId} год`;
+  const month = Number(periodId.slice(5));
+  return `${MONTH_LABELS[month - 1] || periodId} ${periodId.slice(0, 4)}`;
+}
+
+function annualTrendChart(metric) {
+  const trend = metric?.trend || [];
+  if (!trend.length) return `<div class="chart-empty">Нет данных для графика</div>`;
+  const values = trend.map((point) => Number(point.value));
+  const minimum = Math.min(...values);
+  const maximum = Math.max(...values);
+  const range = maximum - minimum || 1;
+  const points = trend.map((point, index) => ({
+    ...point,
+    x: trend.length === 1 ? 50 : 5 + (index / (trend.length - 1)) * 90,
+    y: 82 - ((Number(point.value) - minimum) / range) * 62
+  }));
+  const line = points.map((point) => `${point.x},${point.y}`).join(" ");
+  const markers = points.map((point) => `<span class="dashboard-line-point" style="--point-x:${point.x}%;--point-y:${point.y}%"><strong>${escapeHtml(displayedNumber(point.value))}</strong></span>`).join("");
+  const labels = points.map((point) => `<small class="dashboard-line-month" style="--point-x:${point.x}%">${escapeHtml(point.period_id)}</small>`).join("");
+  return `<div class="dashboard-line-chart annual-trend" role="img" aria-label="Динамика показателя по годам"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><polyline points="${line}"></polyline></svg>${markers}${labels}</div>`;
+}
+
+function comparisonSection(dashboard) {
+  if (!dashboard.compareId) return "";
+  const rows = dashboard.metrics.filter((metric) => metric.value !== null || metric.compareValue !== null).map((metric) => `<tr>
+    <td>${escapeHtml(metric.label)}</td>
+    <td>${metricValueMarkup(metric.value, metric.displayUnit)}</td>
+    <td>${metricValueMarkup(metric.compareValue, metric.displayUnit)}</td>
+    <td>${escapeHtml(formatComparison(metric, dashboard.compareId))}</td>
+  </tr>`).join("");
+  return `<section class="dashboard-panel dashboard-comparison"><div class="panel-heading"><div><span class="section-label">Сравнение</span><h2>${escapeHtml(periodName(dashboard.periodType, dashboard.periodId))} и ${escapeHtml(periodName(dashboard.periodType, dashboard.compareId))}</h2></div></div><div class="table-scroll"><table><thead><tr><th>Показатель</th><th>Выбранный период</th><th>Период сравнения</th><th>Изменение</th></tr></thead><tbody>${rows || `<tr><td colspan="4">Нет данных для сравнения</td></tr>`}</tbody></table></div></section>`;
+}
+
+function directorOverviewSection(overview) {
+  if (!overview) return "";
+  const rows = overview.departments.map((department) => {
+    const metrics = new Map(department.dashboard.metrics.map((metric) => [metric.code, metric]));
+    return `<tr><td><strong>${escapeHtml(department.name)}</strong></td><td>${metricValueMarkup(metrics.get("headcount")?.value, "чел.")}</td><td>${metricValueMarkup(metrics.get("hires")?.value, "чел.")}</td><td>${metricValueMarkup(metrics.get("dismissals")?.value, "чел.")}</td><td>${metricValueMarkup(metrics.get("turnover")?.value, "%", { digits: 1 })}</td><td>${metricValueMarkup(metrics.get("staffing")?.value, "%", { digits: 1 })}</td></tr>`;
+  }).join("");
+  return `<section class="dashboard-panel director-overview"><div class="panel-heading"><div><span class="section-label">Сводка исполнительного директора</span><h2>Компания и подразделения</h2><p class="muted">Единый срез за выбранный период. Значения компании показаны в карточках выше.</p></div></div>${overview.hasCompanySummary ? "" : `<div class="alert alert-warning" role="status">Готовая строка «Компания» не опубликована; проверьте исходный Excel.</div>`}<div class="table-scroll"><table><thead><tr><th>Подразделение</th><th>Численность</th><th>Принято</th><th>Уволено</th><th>Текучесть</th><th>Укомплектованность</th></tr></thead><tbody>${rows || `<tr><td colspan="6">Нет данных по подразделениям</td></tr>`}</tbody></table></div></section>`;
+}
+
 export function dashboardPage({ appName, session, dashboard, departments, directorOverview = null, error = "", flash = "" }) {
   const metricMap = new Map(dashboard.metrics.map((metric) => [metric.code, metric]));
   const yearToDateMap = new Map((dashboard.yearToDateMetrics || []).map((metric) => [metric.code, metric]));
@@ -327,12 +371,17 @@ export function dashboardPage({ appName, session, dashboard, departments, direct
   const ytdDismissals = yearToDateMap.get("dismissals");
   const ytdTurnover = yearToDateMap.get("turnover");
   const scopeOptions = departments.map((department) => `<option value="${escapeHtml(department.code)}" ${department.code === dashboard.scopeCode ? "selected" : ""}>${escapeHtml(department.name)}</option>`).join("");
-  const selectedMonth = Number(dashboard.periodId.slice(5));
+  const isYearMode = dashboard.periodType === "YEAR";
+  const selectedMonth = isYearMode ? null : Number(dashboard.periodId.slice(5));
   const selectedYear = dashboard.periodId.slice(0, 4);
   const years = [...new Set([selectedYear, ...(dashboard.availableYears || []), ...dashboard.metrics.flatMap((metric) => (metric.trend || []).map((point) => point.period_id.slice(0, 4)))])].filter((year) => /^\d{4}$/u.test(year)).sort().reverse();
+  const availablePeriods = [...new Set([dashboard.periodId, dashboard.compareId, ...dashboard.metrics.flatMap((metric) => (metric.trend || []).map((point) => point.period_id))])]
+    .filter((period) => isYearMode ? /^\d{4}$/u.test(period) : /^\d{4}-(0[1-9]|1[0-2])$/u.test(period))
+    .sort().reverse();
+  const compareOptions = availablePeriods.filter((period) => period !== dashboard.periodId).map((period) => `<option value="${escapeHtml(period)}" ${period === dashboard.compareId ? "selected" : ""}>${escapeHtml(periodName(dashboard.periodType, period))}</option>`).join("");
   const sessionDepartmentCodes = session.department_codes?.length ? session.department_codes : [session.department_code || "COMPANY"];
   const restrictedScope = !sessionDepartmentCodes.includes("COMPANY") && sessionDepartmentCodes.length === 1;
-  const filters = `<div class="dashboard-filter-logo">${logo(appName, true)}</div><form method="get" action="/dashboard" class="dashboard-filter-form" data-loading-form><h2>Период</h2><label class="field"><span>Месяц</span><select name="month">${MONTH_LABELS.map((month, index) => `<option value="${String(index + 1).padStart(2, "0")}" ${index + 1 === selectedMonth ? "selected" : ""}>${escapeHtml(month)}</option>`).join("")}</select></label><label class="field"><span>Год</span><select name="year">${years.map((year) => `<option value="${escapeHtml(year)}" ${year === selectedYear ? "selected" : ""}>${escapeHtml(year)}</option>`).join("")}</select></label><div class="dashboard-filter-divider"></div><h2>Подразделение</h2>${restrictedScope ? `<input type="hidden" name="department" value="${escapeHtml(sessionDepartmentCodes[0])}"><div class="filter-static">${escapeHtml(departments.find((item) => item.code === sessionDepartmentCodes[0])?.name || sessionDepartmentCodes[0])}</div>` : `<label class="field"><span>Разрез</span><select name="department">${scopeOptions}</select></label>`}<button class="button primary" type="submit">Показать</button><span class="loading-status" role="status" hidden>Загружаем данные…</span></form>`;
+  const filters = `<div class="dashboard-filter-logo">${logo(appName, true)}</div><form method="get" action="/dashboard" class="dashboard-filter-form" data-loading-form><h2>Период</h2><label class="field"><span>Режим</span><select name="periodType"><option value="MONTH" ${isYearMode ? "" : "selected"}>Месяц</option><option value="YEAR" ${isYearMode ? "selected" : ""}>Год</option></select></label>${isYearMode ? "" : `<label class="field"><span>Месяц</span><select name="month">${MONTH_LABELS.map((month, index) => `<option value="${String(index + 1).padStart(2, "0")}" ${index + 1 === selectedMonth ? "selected" : ""}>${escapeHtml(month)}</option>`).join("")}</select></label>`}<label class="field"><span>Год</span><select name="year">${years.map((year) => `<option value="${escapeHtml(year)}" ${year === selectedYear ? "selected" : ""}>${escapeHtml(year)}</option>`).join("")}</select></label><label class="field"><span>Сравнить с</span><select name="compare"><option value="">Не сравнивать</option>${compareOptions}</select></label><div class="dashboard-filter-divider"></div><h2>Подразделение</h2>${restrictedScope ? `<input type="hidden" name="department" value="${escapeHtml(sessionDepartmentCodes[0])}"><div class="filter-static">${escapeHtml(departments.find((item) => item.code === sessionDepartmentCodes[0])?.name || sessionDepartmentCodes[0])}</div>` : `<label class="field"><span>Разрез</span><select name="department">${scopeOptions}</select></label>`}<button class="button primary" type="submit">Показать</button><span class="loading-status" role="status" hidden>Загружаем данные…</span></form>`;
   const vacancySnapshot = dashboard.vacancySnapshot;
   const hasValues = dashboard.metrics.some((metric) => metric.value !== null);
   const groups = new Map();
@@ -350,11 +399,20 @@ export function dashboardPage({ appName, session, dashboard, departments, direct
   const totals = `<section class="dashboard-totals">${movementSummary}<article class="dashboard-total blue staffing-total"><span>Укомплектованность</span><div class="staffing-values"><strong>${metricValueMarkup(staffing?.value, "%", { digits: 1 })}</strong>${benchmarkCards(staffingPlan?.value, staffing?.value, { higherIsBetter: true })}</div></article><article class="dashboard-total gray metric-total"><span>Количество вакансий</span><strong>${metricValueMarkup(vacancyValue, "шт.")}</strong></article><article class="dashboard-total yellow metric-total"><span>Количество сотрудников на ИС</span><strong>${metricValueMarkup(probation?.value, "чел.")}</strong></article></section>`;
   const analysis = `<section class="dashboard-analysis"><article class="dashboard-panel headcount-panel"><h2>Численность персонала по месяцам, чел.</h2>${headcountChart(headcount, dashboard.periodId)}</article><article class="dashboard-panel movement-panel"><h2>Приёмы и увольнения по месяцам, чел.</h2><div class="chart-legend"><span class="hires">Приёмы</span><span class="dismissals">Увольнения</span></div>${movementChart(hires, dismissals, dashboard.periodId)}</article></section>`;
   const vacancies = `<section class="dashboard-panel vacancy-register"><div class="panel-heading"><div><span class="section-label">Вакансии</span><h2>Список по подразделениям</h2></div><span class="muted">${vacancySnapshot ? `Снимок за ${escapeHtml(vacancySnapshot.periodId)}` : "Снимок не опубликован"}</span></div>${!vacancySnapshot ? `<p class="muted">Снимок вакансий ещё не опубликован.</p>` : vacancyGroups || `<p class="muted">Открытых вакансий нет.</p>`}</section>`;
-  const terminationReasons = terminationReasonsSection(dashboard.terminationReasons, dashboard.periodId);
+  const terminationReasons = isYearMode ? "" : terminationReasonsSection(dashboard.terminationReasons, dashboard.periodId);
   const scopeLabel = dashboard.scopeCode === "COMPANY" ? "Компания" : departments.find((item) => item.code === dashboard.scopeCode)?.name || dashboard.scopeCode;
-  const periodLabel = `Период: январь — ${MONTH_LABELS[selectedMonth - 1].toLocaleLowerCase("ru-RU")} ${selectedYear} · ${scopeLabel}`;
+  const periodLabel = isYearMode ? `Период: ${selectedYear} год · ${scopeLabel}` : `Период: январь — ${MONTH_LABELS[selectedMonth - 1].toLocaleLowerCase("ru-RU")} ${selectedYear} · ${scopeLabel}`;
   const dashboardHeading = `<header class="dashboard-heading"><h1>HR аналитика</h1><p>${escapeHtml(periodLabel)}</p></header>`;
-  const main = hasValues ? `${dashboardHeading}${kpis}${totals}${analysis}${terminationReasons}${vacancies}` : `${dashboardHeading}<section class="empty-state"><h2>Нет данных за выбранный период</h2><p>Выберите другой период или дождитесь публикации HR.</p></section>${terminationReasons}${vacancies}`;
+  const annualKpis = `<section class="dashboard-kpis annual-kpis"><article class="dashboard-kpi headcount-kpi blue"><span>Численность на конец года</span><strong>${metricValueMarkup(headcount?.value, "чел.")}</strong></article><article class="dashboard-kpi green"><span>Принято за год</span><strong>${metricValueMarkup(hires?.value, "чел.")}</strong></article><article class="dashboard-kpi gray"><span>Уволено за год</span><strong>${metricValueMarkup(dismissals?.value, "чел.")}</strong></article><article class="dashboard-kpi gray"><span>Текучесть за год</span><strong>${metricValueMarkup(turnover?.value, "%", { digits: 1 })}</strong></article><article class="dashboard-kpi yellow"><span>Прирост за год</span><strong>${metricValueMarkup(growth?.value, "чел.")}</strong></article></section>`;
+  const annualTotals = `<section class="dashboard-totals annual-totals"><article class="dashboard-total blue metric-total"><span>Укомплектованность</span><strong>${metricValueMarkup(staffing?.value, "%", { digits: 1 })}</strong></article><article class="dashboard-total gray metric-total"><span>Количество вакансий</span><strong>${metricValueMarkup(vacancyMetric?.value, "шт.")}</strong></article><article class="dashboard-total yellow metric-total"><span>Сотрудники на испытательном сроке</span><strong>${metricValueMarkup(probation?.value, "чел.")}</strong></article></section>`;
+  const annualAnalysis = `<section class="dashboard-analysis"><article class="dashboard-panel headcount-panel"><h2>Численность персонала по годам, чел.</h2>${annualTrendChart(headcount)}</article><article class="dashboard-panel"><h2>Что входит в годовой режим</h2><p class="muted">Показаны только годовые значения из опубликованного Excel. Месячные строки, реестр вакансий и причины увольнений остаются в режиме «Месяц».</p><p class="muted">Последнее обновление: ${escapeHtml(formatDateTime(dashboard.updatedAt))}</p></article></section>`;
+  const comparison = comparisonSection(dashboard);
+  const directorSummary = directorOverviewSection(directorOverview);
+  const populatedMain = isYearMode
+    ? `${dashboardHeading}${annualKpis}${annualTotals}${annualAnalysis}${comparison}${directorSummary}`
+    : `${dashboardHeading}${kpis}${totals}${analysis}${comparison}${directorSummary}${terminationReasons}${vacancies}`;
+  const emptyMain = `${dashboardHeading}<section class="empty-state"><h2>Нет данных за выбранный период</h2><p>Выберите другой период или дождитесь публикации HR.</p></section>${comparison}${directorSummary}${terminationReasons}${isYearMode ? "" : vacancies}`;
+  const main = hasValues ? populatedMain : emptyMain;
   const content = `${flash ? `<div class="alert alert-success" role="status">${escapeHtml(flash)}</div>` : ""}${error ? `<div class="alert alert-error" role="alert"><strong>Не удалось обновить данные</strong><span>${escapeHtml(error)}</span><a href="/dashboard" class="button secondary">Повторить</a></div>` : ""}<div class="dashboard-layout"><aside class="dashboard-filter-panel">${filters}</aside><div class="dashboard-content">${main}</div></div>`;
   return appFrame({ appName, session, activePath: "/dashboard", title: "HR аналитика", subtitle: periodLabel, content, sidebarLogo: false, headerIntro: false });
 }
