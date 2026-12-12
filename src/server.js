@@ -39,6 +39,7 @@ export async function start({ envPath = ".env", processEnv = process.env, output
   let logger = createLogger("INFO", output);
   let database;
   let businessDatabase;
+  let importer;
 
   try {
     const config = loadConfig({ envPath, processEnv });
@@ -55,7 +56,7 @@ export async function start({ envPath = ".env", processEnv = process.env, output
       maxFileBytes: config.maxOriginalFileBytes,
       logger
     });
-    const importer = createImportService({ businessStorage, logger });
+    importer = createImportService({ businessStorage, logger });
     const workforce = createWorkforceService(businessDatabase, { logger });
     const branding = createBrandingService({ logoPath: config.brandingLogoPath, logger });
     if (config.seedBusinessData) businessStorage.ensureSyntheticSeed();
@@ -73,8 +74,9 @@ export async function start({ envPath = ".env", processEnv = process.env, output
       environment: config.appEnv,
       url: `http://${config.host}:${config.port}`
     });
-    return { server, config, logger, database, businessDatabase };
+    return { server, config, logger, database, businessDatabase, importer };
   } catch (error) {
+    importer?.close();
     if (businessDatabase) businessDatabase.close();
     if (database) database.close();
     if (error.code === "EADDRINUSE") {
@@ -93,6 +95,7 @@ function installShutdownHandlers(runtime) {
         runtime.logger.error("shutdown_failed", "Не удалось корректно остановить приложение", { errorName: error.name });
         process.exitCode = 1;
       } else {
+        runtime.importer?.close();
         runtime.businessDatabase.close();
         runtime.database.close();
         runtime.logger.info("shutdown_complete", "Приложение остановлено");

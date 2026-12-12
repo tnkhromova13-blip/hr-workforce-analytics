@@ -21,12 +21,45 @@ export class ImportError extends Error {
   }
 }
 
-export function createImportService({ businessStorage, logger, now = () => new Date(), previewTtlMs = 15 * 60 * 1000, parseTimeoutMs = 90 * 1000 }) {
+export function createImportService({
+  businessStorage,
+  logger,
+  now = () => new Date(),
+  previewTtlMs = 15 * 60 * 1000,
+  jobTtlMs = 60 * 60 * 1000,
+  parseTimeoutMs = 90 * 1000,
+  maxQueuedJobs = 10,
+  cleanupIntervalMs = 60 * 1000
+}) {
   const previews = new Map();
   const drafts = new Map();
   const jobs = new Map();
   const pendingJobs = [];
   let activeJobs = 0;
+
+  function cleanupExpired() {
+    const currentTime = now().getTime();
+    let removedPreviews = 0;
+    let removedDrafts = 0;
+    let removedJobs = 0;
+    for (const [id, record] of previews) {
+      if (currentTime - record.createdAt.getTime() > previewTtlMs) { previews.delete(id); removedPreviews += 1; }
+    }
+    for (const [id, record] of drafts) {
+      if (currentTime - record.createdAt.getTime() > previewTtlMs) { drafts.delete(id); removedDrafts += 1; }
+    }
+    for (const [id, job] of jobs) {
+      const finishedAt = job.completedAt?.getTime();
+      if (finishedAt && currentTime - finishedAt > jobTtlMs) { jobs.delete(id); removedJobs += 1; }
+    }
+    if (removedPreviews || removedDrafts || removedJobs) {
+      logger?.info("import_temporary_data_cleaned", "Просроченные данные проверки Excel удалены", { removedPreviews, removedDrafts, removedJobs });
+    }
+    return { removedPreviews, removedDrafts, removedJobs };
+  }
+
+  const cleanupTimer = setInterval(cleanupExpired, Math.max(1_000, cleanupIntervalMs));
+  cleanupTimer.unref?.();
 
   function validateUpload({ content, filename }) {
     if (!Buffer.isBuffer(content) || content.length === 0) throw new ImportError("EMPTY_FILE", "Выберите файл Excel");
@@ -131,6 +164,7 @@ export function createImportService({ businessStorage, logger, now = () => new D
   }
 
   function inspect({ content, filename, period, userId }) {
+    cleanupExpired();
     const parsed = parseUpload({ content, filename });
     return createDraft({ content, filename, period, userId, parsed });
   }
@@ -180,7 +214,11 @@ export function createImportService({ businessStorage, logger, now = () => new D
   }
 
   function enqueueInspect({ content, filename, period, userId }) {
+    cleanupExpired();
     validateUpload({ content, filename });
+    if (pendingJobs.length + activeJobs >= maxQueuedJobs) {
+      throw new ImportError("QUEUE_FULL", "Сейчас проверяется слишком много файлов. Повторите загрузку позже", 429);
+    }
     const id = randomUUID();
     const job = { id, content, filename, period: period || "", userId, status: "QUEUED", createdAt: now() };
     jobs.set(id, job);
@@ -191,6 +229,7 @@ export function createImportService({ businessStorage, logger, now = () => new D
   }
 
   function getJob(jobId, userId) {
+    cleanupExpired();
     const job = jobs.get(jobId);
     if (!job || job.userId !== userId) throw new ImportError("JOB_NOT_FOUND", "Задача проверки не найдена", 404);
     return { id: job.id, status: job.status, filename: job.filename, period: job.period, result: job.result, error: job.error, position: job.status === "QUEUED" ? pendingJobs.findIndex((item) => item.id === job.id) + 1 : 0 };
@@ -246,11 +285,13 @@ export function createImportService({ businessStorage, logger, now = () => new D
   }
 
   function preview({ content, filename, period, userId, mapping = {} }) {
+    cleanupExpired();
     const parsed = parseUpload({ content, filename });
     return buildPreview({ content, filename, period, userId, parsed, mapping });
   }
 
   function previewDraft({ draftId, userId, mapping }) {
+    cleanupExpired();
     const draft = drafts.get(draftId);
     if (!draft || draft.userId !== userId || now().getTime() - draft.createdAt.getTime() > previewTtlMs) throw new ImportError("STALE_DRAFT", "Файл нужно выбрать ещё раз", 409);
     const result = buildPreview({ ...draft, mapping });
@@ -259,6 +300,7 @@ export function createImportService({ businessStorage, logger, now = () => new D
   }
 
   function publish({ previewId, userId, uploadId = null, correctionReason = "" }) {
+    cleanupExpired();
     const record = previews.get(previewId);
     if (!record || record.userId !== userId || now().getTime() - record.createdAt.getTime() > previewTtlMs) {
       previews.delete(previewId);
@@ -322,5 +364,13 @@ export function createImportService({ businessStorage, logger, now = () => new D
     }
   }
 
-  return { inspect, enqueueInspect, getJob, preview, previewDraft, publish };
+  function close() {
+    clearInterval(cleanupTimer);
+    previews.clear();
+    drafts.clear();
+    jobs.clear();
+    pendingJobs.length = 0;
+  }
+
+  return { inspect, enqueueInspect, getJob, preview, previewDraft, publish, cleanupExpired, close };
 }

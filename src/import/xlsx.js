@@ -13,17 +13,19 @@ function xmlText(value = "") {
   return value.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&amp;", "&");
 }
 
-function unzip(buffer, maxExpandedBytes = 40 * 1024 * 1024) {
+function unzip(buffer, maxExpandedBytes = 40 * 1024 * 1024, maxEntries = 1_000) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 22 || buffer.readUInt32LE(0) !== 0x04034b50) {
     throw new XlsxError("FAKE_FORMAT", "Файл не является книгой Excel .xlsx");
   }
   const eocd = buffer.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
   if (eocd < 0) throw new XlsxError("FAKE_FORMAT", "Структура книги Excel повреждена");
   const count = buffer.readUInt16LE(eocd + 10);
+  if (count > maxEntries) throw new XlsxError("TOO_MANY_ENTRIES", "В книге Excel слишком много внутренних файлов", 413);
   let offset = buffer.readUInt32LE(eocd + 16);
   const files = new Map();
   let expanded = 0;
   for (let index = 0; index < count; index += 1) {
+    if (offset < 0 || offset + 46 > buffer.length) throw new XlsxError("FAKE_FORMAT", "Каталог книги Excel повреждён");
     if (buffer.readUInt32LE(offset) !== 0x02014b50) throw new XlsxError("FAKE_FORMAT", "Каталог книги Excel повреждён");
     const method = buffer.readUInt16LE(offset + 10);
     const compressedSize = buffer.readUInt32LE(offset + 20);
@@ -32,16 +34,31 @@ function unzip(buffer, maxExpandedBytes = 40 * 1024 * 1024) {
     const extraLength = buffer.readUInt16LE(offset + 30);
     const commentLength = buffer.readUInt16LE(offset + 32);
     const localOffset = buffer.readUInt32LE(offset + 42);
+    if (offset + 46 + nameLength + extraLength + commentLength > buffer.length || localOffset + 30 > buffer.length) {
+      throw new XlsxError("FAKE_FORMAT", "Структура книги Excel повреждена");
+    }
     const name = buffer.subarray(offset + 46, offset + 46 + nameLength).toString("utf8");
     expanded += expandedSize;
     if (expanded > maxExpandedBytes) throw new XlsxError("EXPANDED_TOO_LARGE", "Распакованная книга Excel слишком велика", 413);
     const localNameLength = buffer.readUInt16LE(localOffset + 26);
     const localExtraLength = buffer.readUInt16LE(localOffset + 28);
     const start = localOffset + 30 + localNameLength + localExtraLength;
+    if (start < 0 || start + compressedSize > buffer.length) throw new XlsxError("FAKE_FORMAT", "Структура книги Excel повреждена");
     const packed = buffer.subarray(start, start + compressedSize);
-    if (method === 0) files.set(name, packed);
-    else if (method === 8) files.set(name, inflateRawSync(packed));
-    else throw new XlsxError("UNSUPPORTED_COMPRESSION", "Книга использует неподдерживаемое сжатие");
+    let unpacked;
+    try {
+      if (method === 0) unpacked = packed;
+      else if (method === 8) unpacked = inflateRawSync(packed, { maxOutputLength: Math.max(1, Math.min(expandedSize || 1, maxExpandedBytes - (expanded - expandedSize))) });
+      else throw new XlsxError("UNSUPPORTED_COMPRESSION", "Книга использует неподдерживаемое сжатие");
+    } catch (error) {
+      if (error instanceof XlsxError) throw error;
+      if (new Set(["ERR_BUFFER_TOO_LARGE", "ERR_OUT_OF_RANGE", "Z_BUF_ERROR"]).has(error.code)) {
+        throw new XlsxError("EXPANDED_TOO_LARGE", "Распакованная книга Excel слишком велика", 413);
+      }
+      throw new XlsxError("FAKE_FORMAT", "Структура книги Excel повреждена");
+    }
+    if (unpacked.length !== expandedSize) throw new XlsxError("FAKE_FORMAT", "Размер содержимого книги Excel не совпадает с каталогом");
+    files.set(name, unpacked);
     offset += 46 + nameLength + extraLength + commentLength;
   }
   return files;

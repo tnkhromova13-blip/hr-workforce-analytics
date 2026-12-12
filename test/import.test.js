@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { deflateRawSync } from "node:zlib";
 import { openBusinessDatabase } from "../src/business/database.js";
 import { createBusinessStorage } from "../src/business/storage.js";
 import { createImportService } from "../src/import/service.js";
@@ -10,12 +11,28 @@ import { createMovementTemplate, parseXlsx } from "../src/import/xlsx.js";
 
 const logger = { info() {}, warning() {}, error() {} };
 
-async function fixture(clock = { value: new Date("2026-11-15T10:00:00Z") }) {
+async function fixture(clock = { value: new Date("2026-11-15T10:00:00Z") }, importerOptions = {}) {
   const directory = await mkdtemp(join(tmpdir(), "hr-import-"));
   const database = openBusinessDatabase(":memory:");
   const storage = createBusinessStorage(database, { storageRoot: directory, maxFileBytes: 10 * 1024 * 1024, logger, now: () => new Date(clock.value) });
-  const importer = createImportService({ businessStorage: storage, logger, now: () => new Date(clock.value) });
+  const importer = createImportService({ businessStorage: storage, logger, now: () => new Date(clock.value), ...importerOptions });
   return { directory, database, storage, importer, clock };
+}
+
+function compressedBomb(declaredExpandedSize = 1) {
+  const name = Buffer.from("[Content_Types].xml");
+  const packed = deflateRawSync(Buffer.alloc(1024, 65));
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(8, 8);
+  local.writeUInt32LE(packed.length, 18); local.writeUInt32LE(declaredExpandedSize, 22); local.writeUInt16LE(name.length, 26);
+  const centralOffset = local.length + name.length + packed.length;
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6); central.writeUInt16LE(8, 10);
+  central.writeUInt32LE(packed.length, 20); central.writeUInt32LE(declaredExpandedSize, 24); central.writeUInt16LE(name.length, 28); central.writeUInt32LE(0, 42);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(1, 8); end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(central.length + name.length, 12); end.writeUInt32LE(centralOffset, 16);
+  return Buffer.concat([local, name, packed, central, name, end]);
 }
 
 test("real xlsx structure is parsed, previewed and published", async () => {
@@ -40,6 +57,7 @@ test("fake format, size, row conflict and stale preview are rejected", async () 
   try {
     assert.throws(() => context.importer.preview({ content: Buffer.from("not xlsx"), filename: "fake.xlsx", period: "2026-08", userId: "test-hr" }), (error) => error.code === "FAKE_FORMAT");
     assert.throws(() => context.importer.preview({ content: Buffer.alloc(10 * 1024 * 1024 + 1), filename: "large.xlsx", period: "2026-08", userId: "test-hr" }), (error) => error.code === "FILE_TOO_LARGE");
+    assert.throws(() => parseXlsx(compressedBomb()), (error) => error.code === "EXPANDED_TOO_LARGE");
     const duplicateRows = [["A", "2026-08", 48, 5, 3, 12, 2], ["A", "2026-08", 49, 4, 2, 11, 1]];
     assert.throws(() => context.importer.preview({ content: createMovementTemplate("2026-08", duplicateRows), filename: "conflict.xlsx", period: "2026-08", userId: "test-hr" }), (error) => error.code === "ROW_ERRORS" && error.details.rowErrors.some((item) => item.includes("конфликт")));
     const missingHeaders = ["Код подразделения", "Период", "Численность", "Приёмы", "Увольнения", "Текучесть"];
@@ -111,6 +129,25 @@ test("Excel checks use a bounded worker queue and expose waiting state", async (
     }
     assert.equal(completed.size, 3);
   } finally { context.database.close(); await rm(context.directory, { recursive: true, force: true }); }
+});
+
+test("Excel queue rejects overflow and completed jobs expire", async () => {
+  const clock = { value: new Date("2026-11-15T10:00:00Z") };
+  const context = await fixture(clock, { maxQueuedJobs: 2, jobTtlMs: 1_000, cleanupIntervalMs: 60_000 });
+  try {
+    const content = createMovementTemplate("2026-08");
+    const first = context.importer.enqueueInspect({ content, filename: "queued-1.xlsx", period: "2026-08", userId: "test-hr" });
+    context.importer.enqueueInspect({ content, filename: "queued-2.xlsx", period: "2026-08", userId: "test-hr" });
+    assert.throws(() => context.importer.enqueueInspect({ content, filename: "queued-3.xlsx", period: "2026-08", userId: "test-hr" }), (error) => error.code === "QUEUE_FULL" && error.statusCode === 429);
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const state = context.importer.getJob(first.id, "test-hr");
+      if (state.status === "READY") break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    clock.value = new Date("2026-11-15T10:00:02Z");
+    context.importer.cleanupExpired();
+    assert.throws(() => context.importer.getJob(first.id, "test-hr"), (error) => error.code === "JOB_NOT_FOUND");
+  } finally { context.importer.close(); context.database.close(); await rm(context.directory, { recursive: true, force: true }); }
 });
 
 test("the admin upload detects and publishes a termination-reasons workbook", async () => {
