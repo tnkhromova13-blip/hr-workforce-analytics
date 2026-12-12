@@ -62,6 +62,8 @@ test("fake format, size, row conflict and stale preview are rejected", async () 
     assert.throws(() => context.importer.preview({ content: createMovementTemplate("2026-08", duplicateRows), filename: "conflict.xlsx", period: "2026-08", userId: "test-hr" }), (error) => error.code === "ROW_ERRORS" && error.details.rowErrors.some((item) => item.includes("конфликт")));
     const missingHeaders = ["Код подразделения", "Период", "Численность", "Приёмы", "Увольнения", "Текучесть"];
     assert.throws(() => context.importer.preview({ content: createMovementTemplate("2026-08", [["A", "2026-08", 48, 5, 3, 12]], missingHeaders), filename: "missing.xlsx", period: "2026-08", userId: "test-hr" }), (error) => error.code === "MISSING_COLUMNS");
+    const legacyVacancyHeaders = [...missingHeaders, "Прирост", "Вакансии"];
+    assert.throws(() => context.importer.preview({ content: createMovementTemplate("2026-08", [["A", "2026-08", 48, 5, 3, 12, 2, 4]], legacyVacancyHeaders), filename: "legacy-vacancies.xlsx", period: "2026-08", userId: "test-hr" }), (error) => error.code === "LEGACY_VACANCIES_UNSUPPORTED");
     const preview = context.importer.preview({ content: createMovementTemplate(), filename: "movement.xlsx", period: "2026-08", userId: "test-hr" });
     context.clock.value = new Date("2026-11-15T10:16:00Z");
     assert.throws(() => context.importer.publish({ previewId: preview.id, userId: "test-hr" }), (error) => error.code === "STALE_PREVIEW");

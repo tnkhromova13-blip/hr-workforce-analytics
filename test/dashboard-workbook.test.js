@@ -75,6 +75,24 @@ test("partially populated month is rejected without replacing published data", (
   assert.throws(() => extractDashboardWorkbook(workbook), (error) => error.code === "INCOMPLETE_MONTH");
 });
 
+test("vacancy dates accept only explicit calendar formats", () => {
+  const russian = workbookFixture();
+  russian.sheets[1].rows[2][3] = "02.01.2026";
+  assert.equal(extractDashboardWorkbook(russian).vacancies[0].openedOn, "2026-01-02");
+
+  const iso = workbookFixture();
+  iso.sheets[1].rows[2][3] = "2026-01-03";
+  assert.equal(extractDashboardWorkbook(iso).vacancies[0].openedOn, "2026-01-03");
+
+  const ambiguous = workbookFixture();
+  ambiguous.sheets[1].rows[2][3] = "02/03/2026";
+  assert.throws(() => extractDashboardWorkbook(ambiguous), (error) => error.code === "INVALID_DATE");
+
+  const impossible = workbookFixture();
+  impossible.sheets[1].rows[2][3] = "31.02.2026";
+  assert.throws(() => extractDashboardWorkbook(impossible), (error) => error.code === "INVALID_DATE");
+});
+
 test("the current administrator sample is recognized and reconciles control values", () => {
   const source = process.env.HR_SAMPLE_MOVEMENT;
   if (!source) return;

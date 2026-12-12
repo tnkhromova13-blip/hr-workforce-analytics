@@ -28,8 +28,20 @@ function percent(value, label) {
 }
 
 function isoDate(value, label) {
-  const date = typeof value === "number" ? new Date(Date.UTC(1899, 11, 30) + Math.round(value) * 86_400_000) : new Date(text(value));
-  if (Number.isNaN(date.getTime())) throw new XlsxError("INVALID_DATE", `${label}: дата не распознана`);
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) throw new XlsxError("INVALID_DATE", `${label}: дата не распознана`);
+    return new Date(Date.UTC(1899, 11, 30) + Math.round(value) * 86_400_000).toISOString().slice(0, 10);
+  }
+  const source = text(value);
+  const iso = source.match(/^(\d{4})-(\d{2})-(\d{2})$/u);
+  const russian = source.match(/^(\d{2})\.(\d{2})\.(\d{4})$/u);
+  const parts = iso ? [Number(iso[1]), Number(iso[2]), Number(iso[3])] : russian ? [Number(russian[3]), Number(russian[2]), Number(russian[1])] : null;
+  if (!parts) throw new XlsxError("INVALID_DATE", `${label}: используйте дату Excel, ДД.ММ.ГГГГ или ГГГГ-ММ-ДД`);
+  const [year, month, day] = parts;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+    throw new XlsxError("INVALID_DATE", `${label}: такой календарной даты не существует`);
+  }
   return date.toISOString().slice(0, 10);
 }
 

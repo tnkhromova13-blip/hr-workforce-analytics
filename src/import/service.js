@@ -6,8 +6,8 @@ import { parseXlsx, XlsxError } from "./xlsx.js";
 
 const REQUIRED = ["Код подразделения", "Период", "Численность", "Приёмы", "Увольнения", "Текучесть", "Прирост"];
 const ALIASES = new Map([["Ушли", "Увольнения"], ["Уволено", "Увольнения"], ["Принято", "Приёмы"]]);
-const METRICS = new Map([["Численность", ["headcount", "people"]], ["Приёмы", ["hires", "people"]], ["Увольнения", ["dismissals", "people"]], ["Текучесть", ["turnover", "percent"]], ["Прирост", ["growth", "people"]], ["Укомплектованность", ["staffing", "percent"]], ["Вакансии", ["vacancy_count", "people"]]]);
-const FIELDS = [...REQUIRED, "Укомплектованность", "Вакансии"];
+const METRICS = new Map([["Численность", ["headcount", "people"]], ["Приёмы", ["hires", "people"]], ["Увольнения", ["dismissals", "people"]], ["Текучесть", ["turnover", "percent"]], ["Прирост", ["growth", "people"]], ["Укомплектованность", ["staffing", "percent"]]]);
+const FIELDS = [...REQUIRED, "Укомплектованность"];
 const DEPARTMENTS = new Set(["РС", "ЦС", "ОП", "BO"]);
 const COMPANY_METRICS = new Set(["Численность", "Текучесть", "Прирост", "Укомплектованность"]);
 
@@ -82,6 +82,9 @@ export function createImportService({
 
   function createDraft({ content, filename, period, userId, parsed }) {
     if (!/^\d{4}-(0[1-9]|1[0-2])$/u.test(period)) throw new ImportError("INVALID_PERIOD", "Укажите период в формате ГГГГ-ММ");
+    if (parsed.headers.includes("Вакансии")) {
+      throw new ImportError("LEGACY_VACANCIES_UNSUPPORTED", "Данные о вакансиях загрузите через лист «вакансии» утверждённой книги");
+    }
     const saved = businessStorage.getImportMapping("movement");
     const suggestions = Object.fromEntries(parsed.headers.map((header) => [header, saved[header] || ALIASES.get(header) || (FIELDS.includes(header) ? header : "")]));
     const id = randomUUID();
@@ -238,6 +241,9 @@ export function createImportService({
   function buildPreview({ content, filename, period, userId, parsed, mapping = {} }) {
     if (!/^\d{4}-(0[1-9]|1[0-2])$/u.test(period)) throw new ImportError("INVALID_PERIOD", "Укажите период в формате ГГГГ-ММ");
     const resolved = parsed.headers.map((header) => mapping[header] || ALIASES.get(header) || header);
+    if (resolved.includes("Вакансии")) {
+      throw new ImportError("LEGACY_VACANCIES_UNSUPPORTED", "Данные о вакансиях загрузите через лист «вакансии» утверждённой книги");
+    }
     const missing = REQUIRED.filter((header) => !resolved.includes(header));
     if (missing.length) throw new ImportError("MISSING_COLUMNS", `Не найдены обязательные столбцы: ${missing.join(", ")}`, 422, { headers: parsed.headers, missing });
     const indexes = Object.fromEntries(FIELDS.map((header) => [header, resolved.indexOf(header)]));
