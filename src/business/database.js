@@ -73,7 +73,9 @@ const MIGRATION = `
   CREATE TABLE IF NOT EXISTS termination_reason_imports (
     id TEXT PRIMARY KEY,
     checksum_sha256 TEXT NOT NULL UNIQUE,
+    storage_key TEXT UNIQUE,
     original_filename TEXT NOT NULL,
+    size_bytes INTEGER CHECK (size_bytes > 0),
     reporting_year TEXT NOT NULL,
     row_count INTEGER NOT NULL CHECK (row_count > 0),
     created_by TEXT NOT NULL,
@@ -143,12 +145,20 @@ export function openBusinessDatabase(databasePath, { now = () => new Date() } = 
     if (!terminationImportColumns.some((column) => column.name === "correction_reason")) {
       database.exec("ALTER TABLE termination_reason_imports ADD COLUMN correction_reason TEXT");
     }
+    if (!terminationImportColumns.some((column) => column.name === "storage_key")) {
+      database.exec("ALTER TABLE termination_reason_imports ADD COLUMN storage_key TEXT");
+    }
+    if (!terminationImportColumns.some((column) => column.name === "size_bytes")) {
+      database.exec("ALTER TABLE termination_reason_imports ADD COLUMN size_bytes INTEGER");
+    }
+    database.exec("CREATE UNIQUE INDEX IF NOT EXISTS termination_reason_storage_key_idx ON termination_reason_imports(storage_key) WHERE storage_key IS NOT NULL");
     database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (1, ?)").run(now().toISOString());
     database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (2, ?)").run(now().toISOString());
     database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (3, ?)").run(now().toISOString());
     database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (4, ?)").run(now().toISOString());
     database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (5, ?)").run(now().toISOString());
     database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (6, ?)").run(now().toISOString());
+    database.prepare("INSERT OR IGNORE INTO business_migrations (version, applied_at) VALUES (7, ?)").run(now().toISOString());
     database.prepare("INSERT OR IGNORE INTO departments (code, name) VALUES ('A', 'Подразделение A'), ('B', 'Подразделение B'), ('COMPANY', 'Компания')").run();
     database.exec("COMMIT");
   } catch (error) {

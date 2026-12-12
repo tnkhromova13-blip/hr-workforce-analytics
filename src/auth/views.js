@@ -131,6 +131,12 @@ export function storagePage({ appName, session, summary, flash = "" }) {
     <td>${escapeHtml(version.original_filename)}<span>${version.size_bytes} байт</span></td>
     <td><a class="button secondary" href="/uploads/versions/${encodeURIComponent(version.id)}/original">Скачать оригинал</a></td>
   </tr>`).join("");
+  const terminationRows = summary.terminationImports.map((item) => `<tr>
+    <td><strong>Причины увольнений</strong><span>Год ${escapeHtml(item.reporting_year)}</span></td>
+    <td><code>${escapeHtml(item.id)}</code><span>${item.row_count} строк</span></td>
+    <td>${escapeHtml(item.original_filename)}<span>${item.size_bytes ? `${item.size_bytes} байт` : "Размер не сохранён"}</span></td>
+    <td>${item.original_available ? `<a class="button secondary" href="/uploads/termination/${encodeURIComponent(item.id)}/original">Скачать оригинал</a>` : `<span class="muted">Оригинал старой загрузки недоступен</span>`}</td>
+  </tr>`).join("");
   const unverified = [...new Set(summary.versions.flatMap((version) => version.unverifiedFields))];
   const body = `<div class="app-shell">
     ${sidebarToggle()}
@@ -142,6 +148,7 @@ export function storagePage({ appName, session, summary, flash = "" }) {
       <form method="post" action="/uploads/preview" enctype="multipart/form-data" class="admin-form"><input type="hidden" name="csrf" value="${escapeHtml(session.csrf_token)}"><label class="field"><span>Excel до 10 МиБ</span><input name="file" type="file" accept=".xlsx" required></label><button class="button primary" type="submit">Проверить файл</button></form></section>
       <div class="summary-grid"><article><span>Версии</span><strong>${summary.counts.upload_versions}</strong></article><article><span>Показатели</span><strong>${summary.counts.metric_values}</strong></article><article><span>Вакансии</span><strong>${summary.counts.vacancy_snapshots}</strong></article><article><span>Планы</span><strong>${summary.counts.plans}</strong></article></div>
       <section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Сохранённые версии</span><h2>Оригиналы и идентификаторы</h2></div><span class="status-pill">Целостность проверена</span></div><div class="table-scroll"><table><thead><tr><th>Источник</th><th>Период</th><th>Идентификатор версии</th><th>Файл</th><th></th></tr></thead><tbody>${versionRows}</tbody></table></div></section>
+      <section class="storage-panel"><div class="panel-heading"><div><span class="section-label">Причины увольнений</span><h2>Исходные файлы</h2></div></div><div class="table-scroll"><table><thead><tr><th>Источник</th><th>Идентификатор</th><th>Файл</th><th></th></tr></thead><tbody>${terminationRows || `<tr><td colspan="4">Загрузок пока нет</td></tr>`}</tbody></table></div></section>
       <section class="notice"><strong>Поля требуют сверки с обезличенными Excel</strong><p>Используются синтетические файлы. Пока не подтверждены: ${escapeHtml(unverified.join(", "))}.</p></section>
     </main>
   </div>`;

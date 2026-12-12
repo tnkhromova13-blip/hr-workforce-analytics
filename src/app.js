@@ -502,6 +502,27 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
       return;
     }
 
+    const terminationOriginalMatch = path.match(/^\/uploads\/termination\/([^/]+)\/original$/u);
+    if (new Set(["GET", "HEAD"]).has(method) && terminationOriginalMatch) {
+      try {
+        const original = businessStorage.readTerminationOriginal(decodeURIComponent(terminationOriginalMatch[1]), { userId: session.user_id, role: session.role });
+        send(response, 200, "application/octet-stream", original.content, requestId, method, {
+          "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(original.original_filename)}`
+        });
+      } catch (error) {
+        const statusCode = error.statusCode || 500;
+        send(response, statusCode, "text/html; charset=utf-8", errorPage({
+          appName: config.appName,
+          statusCode,
+          title: statusCode === 403 ? "Нет доступа" : statusCode === 404 ? "Файл не найден" : "Не удалось выдать файл",
+          message: error.message,
+          requestId,
+          signedIn: true
+        }), requestId, method);
+      }
+      return;
+    }
+
     if (new Set(["GET", "HEAD"]).has(method) && new Set(["/uploads", "/uploads/storage"]).has(path)) {
       if (session.role !== "HR") {
         logger.warning("access_denied", "Отказ в доступе к бизнес-хранилищу", { requestId, userId: session.user_id, role: session.role, path });

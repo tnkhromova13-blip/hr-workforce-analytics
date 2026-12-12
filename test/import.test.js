@@ -169,6 +169,12 @@ test("the admin upload detects and publishes a termination-reasons workbook", as
     assert.equal(job.result.preview.rows, 1);
     const published = context.importer.publish({ previewId: job.result.preview.id, userId: "test-hr" });
     assert.equal(published.rowCount, 1);
+    const original = context.storage.readTerminationOriginal(published.importId, { userId: "test-hr", role: "HR" });
+    assert.deepEqual(original.content, content);
+    assert.equal(original.original_filename, "Причины увольнения 2026.xlsx");
+    assert.equal(context.storage.getSummary({ userId: "test-hr", role: "HR" }).terminationImports[0].original_available, 1);
+    assert.equal(context.storage.verifyIntegrity().checkedFiles, 1);
+    assert.throws(() => context.storage.readTerminationOriginal(published.importId, { userId: "test-manager", role: "MANAGER" }), (error) => error.code === "ACCESS_DENIED");
     assert.deepEqual({ ...context.database.prepare("SELECT period_id, department_code, tenure_group, reason FROM termination_reasons").get() }, {
       period_id: "2026-11", department_code: "SALES", tenure_group: "до 3 мес", reason: "По собственному"
     });

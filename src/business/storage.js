@@ -183,7 +183,13 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
       JOIN original_files f ON f.version_id = v.id
       ORDER BY v.created_at DESC, v.id
     `).all().map((row) => ({ ...row, periods: JSON.parse(row.periods_json), unverifiedFields: JSON.parse(row.unverified_fields_json) }));
-    return { counts, versions };
+    const terminationImports = database.prepare(`
+      SELECT id, original_filename, size_bytes, reporting_year, row_count, created_at,
+             CASE WHEN storage_key IS NULL THEN 0 ELSE 1 END AS original_available
+      FROM termination_reason_imports
+      ORDER BY created_at DESC, id
+    `).all();
+    return { counts, versions, terminationImports };
   }
 
   function verifyIntegrity() {
@@ -194,7 +200,36 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
         throw new BusinessStorageError("INTEGRITY_FAILED", "Проверка целостности файлов не пройдена", 500);
       }
     }
-    return { checkedFiles: files.length };
+    const terminationFiles = database.prepare("SELECT id, storage_key, checksum_sha256 FROM termination_reason_imports WHERE storage_key IS NOT NULL").all();
+    for (const file of terminationFiles) {
+      const filePath = storagePath(file.storage_key);
+      if (!existsSync(filePath) || sha256(readFileSync(filePath)) !== file.checksum_sha256) {
+        throw new BusinessStorageError("INTEGRITY_FAILED", "Проверка целостности файлов не пройдена", 500);
+      }
+    }
+    return { checkedFiles: files.length + terminationFiles.length };
+  }
+
+  function readTerminationOriginal(importId, requester) {
+    if (requester.role !== "HR") {
+      logger?.warning("termination_original_access_denied", "Отказ в выдаче файла причин увольнений", { importId, userId: requester.userId, role: requester.role });
+      throw new BusinessStorageError("ACCESS_DENIED", "Исходный файл доступен только HR", 403);
+    }
+    const record = database.prepare("SELECT * FROM termination_reason_imports WHERE id = ?").get(importId);
+    if (!record) throw new BusinessStorageError("IMPORT_NOT_FOUND", "Загрузка причин увольнений не найдена", 404);
+    if (!record.storage_key) throw new BusinessStorageError("ORIGINAL_NOT_STORED", "Для этой старой загрузки исходный файл не был сохранён", 404);
+    const filePath = storagePath(record.storage_key);
+    if (!existsSync(filePath)) {
+      logger?.error("termination_original_missing", "Исходный файл причин увольнений отсутствует", { importId });
+      throw new BusinessStorageError("FILE_MISSING", "Исходный файл причин увольнений не найден", 404);
+    }
+    const content = readFileSync(filePath);
+    if (sha256(content) !== record.checksum_sha256) {
+      logger?.error("termination_original_integrity_failed", "Контрольная сумма файла причин увольнений не совпала", { importId });
+      throw new BusinessStorageError("INTEGRITY_FAILED", "Не удалось подтвердить целостность исходного файла", 500);
+    }
+    logger?.info("termination_original_read", "Исходный файл причин увольнений выдан", { importId, userId: requester.userId });
+    return { ...record, content };
   }
 
   function getImportMapping(sourceType) {
@@ -283,11 +318,23 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
     if (current && !String(correctionReason).trim()) throw new BusinessStorageError("CORRECTION_REASON_REQUIRED", "Для замены укажите причину", 409);
     const importId = randomUUID();
     const createdAt = now().toISOString();
+    const originalFilename = String(filename || "Причины увольнения.xlsx");
+    const extension = /^\.[a-z0-9]{1,10}$/u.test(extname(originalFilename).toLowerCase())
+      ? extname(originalFilename).toLowerCase()
+      : ".bin";
+    const storageKey = `termination/${importId}${extension}`;
+    const finalPath = storagePath(storageKey);
+    const temporaryPath = `${finalPath}.tmp-${randomUUID()}`;
+    mkdirSync(resolve(finalPath, ".."), { recursive: true });
+    writeFileSync(temporaryPath, content, { flag: "wx" });
     const insert = database.prepare(`INSERT INTO termination_reasons
       (id, import_id, source_row, period_id, department_code, tenure_group, reason, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
-    database.exec("BEGIN IMMEDIATE");
+    let transactionStarted = false;
+    let finalCreated = false;
     try {
+      database.exec("BEGIN IMMEDIATE");
+      transactionStarted = true;
       const departmentNames = new Map([
         ["CENTRAL_WAREHOUSE", "ЦС"], ["REGIONAL_WAREHOUSES", "Региональные склады"],
         ["SALES", "Продажи"], ["OFFICE", "Офис"]
@@ -297,12 +344,19 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
         if (departmentNames.has(code)) upsertDepartment.run(code, departmentNames.get(code));
       }
       database.prepare(`INSERT INTO termination_reason_imports
-        (id, checksum_sha256, original_filename, reporting_year, row_count, created_by, created_at, replaces_import_id, correction_reason)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(importId, checksum, String(filename || "Причины увольнения.xlsx"), String(year), records.length, createdBy, createdAt, current?.id || null, current ? String(correctionReason).trim() : null);
+        (id, checksum_sha256, storage_key, original_filename, size_bytes, reporting_year, row_count, created_by, created_at, replaces_import_id, correction_reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(importId, checksum, storageKey, originalFilename, content.length, String(year), records.length, createdBy, createdAt, current?.id || null, current ? String(correctionReason).trim() : null);
       for (const record of records) insert.run(randomUUID(), importId, record.sourceRow, record.periodId, record.departmentCode, record.tenureGroup, record.reason, createdAt);
+      renameSync(temporaryPath, finalPath);
+      finalCreated = true;
       database.exec("COMMIT");
+      transactionStarted = false;
     } catch (error) {
-      database.exec("ROLLBACK");
+      if (transactionStarted) {
+        try { database.exec("ROLLBACK"); } catch {}
+      }
+      rmSync(temporaryPath, { force: true });
+      if (finalCreated) rmSync(finalPath, { force: true });
       logger?.error("termination_reasons_import_failed", "Не удалось сохранить причины увольнений", { importId, errorName: error.name, errorCode: error.code });
       throw error;
     }
@@ -427,5 +481,5 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
       .run(now().toISOString());
   }
 
-  return { createUploadVersion, readOriginal, getSummary, verifyIntegrity, ensureSyntheticSeed, storagePath, getImportMapping, saveImportMapping, classifyMetrics, classifyVacancies, classifyTerminationReasons, importTerminationReasons };
+  return { createUploadVersion, readOriginal, readTerminationOriginal, getSummary, verifyIntegrity, ensureSyntheticSeed, storagePath, getImportMapping, saveImportMapping, classifyMetrics, classifyVacancies, classifyTerminationReasons, importTerminationReasons };
 }
