@@ -186,10 +186,16 @@ test("HR and director receive the agreed menus and start pages", async () => {
     const directorPage = await fetch(`${baseUrl}/dashboard?scope=company`, { headers: { cookie: directorCookie } });
     const directorHtml = await directorPage.text();
     assert.match(directorHtml, /Компания/u);
-    assert.doesNotMatch(directorHtml, /Дашборд персонала/u);
+    assert.match(directorHtml, /Дашборд персонала/u);
     assert.doesNotMatch(directorHtml, /Планирование персонала/u);
     assert.doesNotMatch(directorHtml, /Загрузка данных/u);
     assert.doesNotMatch(directorHtml, /Пользователи/u);
+
+    const managerLogin = await loginAs("manager.a.test", "Manager2026Pass");
+    const managerCookie = managerLogin.headers.get("set-cookie").split(";")[0];
+    const managerHtml = await (await fetch(`${baseUrl}/dashboard?department=A`, { headers: { cookie: managerCookie } })).text();
+    assert.match(managerHtml, /Дашборд персонала/u);
+    assert.doesNotMatch(managerHtml, /href="\/uploads"|href="\/users"|href="\/branding"/u);
   });
 });
 
@@ -395,7 +401,7 @@ test("three roles can use the dashboard while planning remains unavailable", asy
     assert.match(dashboardHtml, /Прирост с начала года/u);
     assert.match(dashboardHtml, /synthetic-closed/u);
     assert.match(dashboardHtml, /HR аналитика/u);
-    assert.doesNotMatch(dashboardHtml, /Дашборд персонала/u);
+    assert.match(dashboardHtml, /Дашборд персонала/u);
     assert.doesNotMatch(dashboardHtml, /Аналитика персонала/u);
     assert.match(dashboardHtml, /class="dashboard-filter-logo"/u);
     assert.match(dashboardHtml, /class="dashboard-heading"><h1>HR аналитика<\/h1><p>Период:/u);

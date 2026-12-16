@@ -98,7 +98,7 @@ export function passwordPage({ appName, session, required = false, errors = {}, 
 
 function navItems(session, activePath) {
   const items = [
-    ["/dashboard", "Дашборд персонала", ["HR"]],
+    ["/dashboard", "Дашборд персонала", ["HR", "MANAGER", "DIRECTOR"]],
     ["/uploads", "Загрузка данных", ["HR"]],
     ["/users", "Пользователи", ["HR"]],
     ["/branding", "Логотип", ["HR"]]
