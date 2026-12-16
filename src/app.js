@@ -392,15 +392,13 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
       try {
         const selectedMonth = url.searchParams.get("month");
         const selectedYear = url.searchParams.get("year");
-        const legacyPeriod = url.searchParams.get("period") || "";
-        const requestedPeriodType = url.searchParams.get("periodType");
-        const periodType = requestedPeriodType === "YEAR" || (!requestedPeriodType && /^\d{4}$/u.test(legacyPeriod)) ? "YEAR" : "MONTH";
-        const selectedPeriod = periodType === "YEAR"
-          ? (/^\d{4}$/u.test(selectedYear || "") ? selectedYear : "")
-          : (/^\d{4}$/u.test(selectedYear || "") && /^(0[1-9]|1[0-2])$/u.test(selectedMonth || "") ? `${selectedYear}-${selectedMonth}` : "");
+        const legacyPeriod = /^\d{4}-(0[1-9]|1[0-2])$/u.test(url.searchParams.get("period") || "") ? url.searchParams.get("period") : "";
+        const periodType = "MONTH";
+        const selectedPeriod = /^\d{4}$/u.test(selectedYear || "") && /^(0[1-9]|1[0-2])$/u.test(selectedMonth || "") ? `${selectedYear}-${selectedMonth}` : "";
         const periodId = selectedPeriod || legacyPeriod || workforce.getLatestPeriod(requester, { scopeCode, periodType });
-        const dashboard = workforce.getDashboard(requester, { scopeCode, periodType, periodId, compareId: url.searchParams.get("compare") || "" });
-        const directorOverview = session.role === "DIRECTOR" && unrestricted ? workforce.getDirectorOverview(requester, { periodType, periodId, compareId: url.searchParams.get("compare") || "" }) : null;
+        const compareId = /^\d{4}-(0[1-9]|1[0-2])$/u.test(url.searchParams.get("compare") || "") ? url.searchParams.get("compare") : "";
+        const dashboard = workforce.getDashboard(requester, { scopeCode, periodType, periodId, compareId });
+        const directorOverview = session.role === "DIRECTOR" && unrestricted ? workforce.getDirectorOverview(requester, { periodType, periodId, compareId }) : null;
         send(response, 200, "text/html; charset=utf-8", dashboardPage({ appName: config.appName, session, dashboard, departments, directorOverview, flash: url.searchParams.get("passwordChanged") === "1" ? "Пароль успешно изменён" : "" }), requestId, method);
       } catch (error) {
         logger.warning("dashboard_rejected", "Запрос дашборда отклонён", { requestId, userId: session.user_id, code: error.code });

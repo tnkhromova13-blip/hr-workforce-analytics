@@ -98,22 +98,32 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
     const cutoff = retentionCutoff(months);
     const latestMonth = database.prepare("SELECT MAX(period_id) AS value FROM metric_values WHERE period_type = 'MONTH'").get().value;
     const latestYear = database.prepare("SELECT MAX(period_id) AS value FROM metric_values WHERE period_type = 'YEAR'").get().value;
-    const uploadCandidates = database.prepare(`SELECT v.id, v.upload_id, v.version_number, v.created_at, u.source_type, u.periods_json,
+    const uploadRows = database.prepare(`SELECT v.id, v.upload_id, v.version_number, v.created_at, u.source_type, u.periods_json,
         f.storage_key, f.original_filename, f.size_bytes,
         (SELECT COUNT(*) FROM metric_values m WHERE m.version_id = v.id) AS metric_count,
         (SELECT COUNT(*) FROM vacancy_snapshots s WHERE s.version_id = v.id) AS vacancy_count
       FROM upload_versions v JOIN uploads u ON u.id = v.upload_id JOIN original_files f ON f.version_id = v.id
-      ORDER BY v.created_at, v.id`).all().flatMap((row) => {
-        const periods = JSON.parse(row.periods_json);
-        const protectedLatest = periods.includes(latestMonth) || periods.includes(latestYear);
-        if (!periods.length || protectedLatest || !periods.every((period) => periodExpired(period, cutoff))) return [];
-        return [{
-          kind: "UPLOAD_VERSION", id: row.id, uploadId: row.upload_id, sourceType: row.source_type,
-          originalFilename: row.original_filename, sizeBytes: row.size_bytes, periods,
-          metricCount: row.metric_count, vacancyCount: row.vacancy_count, rowCount: row.metric_count + row.vacancy_count,
-          createdAt: row.created_at
-        }];
-      });
+      ORDER BY v.upload_id, v.version_number, v.created_at, v.id`).all();
+    const uploadsById = new Map();
+    for (const row of uploadRows) {
+      const periods = JSON.parse(row.periods_json);
+      const current = uploadsById.get(row.upload_id) || {
+        kind: "UPLOAD", id: row.upload_id, uploadId: row.upload_id, sourceType: row.source_type,
+        originalFilename: row.original_filename, originalFilenames: [], versions: [], periods,
+        sizeBytes: 0, metricCount: 0, vacancyCount: 0, rowCount: 0, createdAt: row.created_at
+      };
+      current.originalFilenames.push(row.original_filename);
+      current.versions.push({ id: row.id, versionNumber: row.version_number, originalFilename: row.original_filename, createdAt: row.created_at });
+      current.sizeBytes += row.size_bytes;
+      current.metricCount += row.metric_count;
+      current.vacancyCount += row.vacancy_count;
+      current.rowCount += row.metric_count + row.vacancy_count;
+      uploadsById.set(row.upload_id, current);
+    }
+    const uploadCandidates = [...uploadsById.values()].filter((item) => {
+      const protectedLatest = item.periods.includes(latestMonth) || item.periods.includes(latestYear);
+      return item.periods.length && !protectedLatest && item.periods.every((period) => periodExpired(period, cutoff));
+    });
     const latestTerminationYear = database.prepare("SELECT MAX(reporting_year) AS value FROM termination_reason_imports").get().value;
     const terminationCandidates = database.prepare(`SELECT id, original_filename, size_bytes, reporting_year, row_count, created_at
       FROM termination_reason_imports ORDER BY created_at, id`).all().flatMap((row) => {
@@ -181,38 +191,55 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
     if (confirmation !== "DELETE") throw new BusinessStorageError("CONFIRMATION_REQUIRED", "Подтвердите удаление опубликованных данных", 409);
     const candidate = retentionOverview().candidates.find((item) => item.kind === kind && item.id === id);
     if (!candidate) throw new BusinessStorageError("NOT_RETENTION_CANDIDATE", "Эти данные нельзя удалить: срок ещё не истёк либо это последний опубликованный период", 409);
-    const fileRecord = kind === "UPLOAD_VERSION"
-      ? database.prepare("SELECT storage_key FROM original_files WHERE version_id = ?").get(id)
-      : database.prepare("SELECT storage_key FROM termination_reason_imports WHERE id = ?").get(id);
-    if (!fileRecord?.storage_key) throw new BusinessStorageError("FILE_MISSING", "Исходный файл для безопасного удаления не найден", 404);
-    const originalPath = storagePath(fileRecord.storage_key);
-    if (!existsSync(originalPath)) throw new BusinessStorageError("FILE_MISSING", "Исходный файл для безопасного удаления не найден", 404);
-    const deletionId = randomUUID();
-    const deletionKey = `pending-delete/${deletionId}${extname(originalPath) || ".bin"}`;
-    const deletionPath = storagePath(deletionKey);
-    mkdirSync(resolve(deletionPath, ".."), { recursive: true });
-    renameSync(originalPath, deletionPath);
+    const fileRecords = kind === "UPLOAD"
+      ? database.prepare(`SELECT f.storage_key FROM original_files f
+          JOIN upload_versions v ON v.id = f.version_id WHERE v.upload_id = ? ORDER BY v.version_number, v.id`).all(id)
+      : [database.prepare("SELECT storage_key FROM termination_reason_imports WHERE id = ?").get(id)].filter(Boolean);
+    if (!fileRecords.length || (kind === "UPLOAD" && fileRecords.length !== candidate.versions.length) || fileRecords.some((item) => !item.storage_key)) {
+      throw new BusinessStorageError("FILE_MISSING", "Не все исходные файлы набора найдены. Удаление отменено", 404);
+    }
+    const pendingFiles = fileRecords.map((fileRecord) => {
+      const originalPath = storagePath(fileRecord.storage_key);
+      const deletionId = randomUUID();
+      const deletionKey = `pending-delete/${deletionId}${extname(originalPath) || ".bin"}`;
+      return { deletionId, deletionKey, deletionPath: storagePath(deletionKey), originalPath };
+    });
+    if (pendingFiles.some((item) => !existsSync(item.originalPath))) {
+      throw new BusinessStorageError("FILE_MISSING", "Не все исходные файлы набора найдены. Удаление отменено", 404);
+    }
+    const movedFiles = [];
+    try {
+      for (const file of pendingFiles) {
+        mkdirSync(resolve(file.deletionPath, ".."), { recursive: true });
+        renameSync(file.originalPath, file.deletionPath);
+        movedFiles.push(file);
+      }
+    } catch (error) {
+      for (const file of movedFiles.reverse()) if (existsSync(file.deletionPath)) renameSync(file.deletionPath, file.originalPath);
+      throw error;
+    }
     let transactionStarted = false;
     try {
       database.exec("BEGIN IMMEDIATE");
       transactionStarted = true;
-      if (kind === "UPLOAD_VERSION") {
-        database.prepare("DELETE FROM metric_values WHERE version_id = ?").run(id);
-        database.prepare("DELETE FROM vacancy_snapshots WHERE version_id = ?").run(id);
-        database.prepare("DELETE FROM original_files WHERE version_id = ?").run(id);
-        database.prepare("DELETE FROM upload_versions WHERE id = ?").run(id);
-        database.prepare("DELETE FROM uploads WHERE id = ? AND NOT EXISTS (SELECT 1 FROM upload_versions WHERE upload_id = uploads.id)").run(candidate.uploadId);
+      if (kind === "UPLOAD") {
+        database.prepare("DELETE FROM metric_values WHERE version_id IN (SELECT id FROM upload_versions WHERE upload_id = ?)").run(id);
+        database.prepare("DELETE FROM vacancy_snapshots WHERE version_id IN (SELECT id FROM upload_versions WHERE upload_id = ?)").run(id);
+        database.prepare("DELETE FROM original_files WHERE version_id IN (SELECT id FROM upload_versions WHERE upload_id = ?)").run(id);
+        database.prepare("DELETE FROM upload_versions WHERE upload_id = ?").run(id);
+        database.prepare("DELETE FROM uploads WHERE id = ?").run(id);
       } else {
         database.prepare("DELETE FROM termination_reasons WHERE import_id = ?").run(id);
         database.prepare("DELETE FROM termination_reason_imports WHERE id = ?").run(id);
       }
-      database.prepare("INSERT INTO pending_file_deletions (id, storage_key, created_at) VALUES (?, ?, ?)").run(deletionId, deletionKey, now().toISOString());
+      const insertPending = database.prepare("INSERT INTO pending_file_deletions (id, storage_key, created_at) VALUES (?, ?, ?)");
+      for (const file of pendingFiles) insertPending.run(file.deletionId, file.deletionKey, now().toISOString());
       businessAudit.appendInTransaction({
         actorId: requester.userId,
         action: "PUBLISHED_DATA_DELETED",
         targetType: kind,
         targetId: id,
-        details: { sourceType: candidate.sourceType, rowCount: candidate.rowCount, sizeBytes: candidate.sizeBytes }
+        details: { sourceType: candidate.sourceType, rowCount: candidate.rowCount, sizeBytes: candidate.sizeBytes, versionCount: candidate.versions?.length || 1 }
       });
       database.exec("COMMIT");
       transactionStarted = false;
@@ -220,10 +247,10 @@ export function createBusinessStorage(database, { storageRoot, maxFileBytes, log
       if (transactionStarted) {
         try { database.exec("ROLLBACK"); } catch {}
       }
-      if (existsSync(deletionPath)) renameSync(deletionPath, originalPath);
+      for (const file of [...pendingFiles].reverse()) if (existsSync(file.deletionPath)) renameSync(file.deletionPath, file.originalPath);
       throw error;
     }
-    const fileRemoved = finishPendingFileDeletion(deletionId);
+    const fileRemoved = pendingFiles.map((file) => finishPendingFileDeletion(file.deletionId)).every(Boolean);
     return { ...candidate, fileRemoved };
   }
 

@@ -13,7 +13,7 @@ const ACTIONS = new Set([
 
 const DETAIL_FIELDS = new Set([
   "sourceType", "uploadId", "reportingYear", "rowCount", "sizeBytes", "correction",
-  "setting", "oldValue", "newValue", "removedCount", "retentionDays"
+  "setting", "oldValue", "newValue", "removedCount", "retentionDays", "versionCount"
 ]);
 
 function safeDetails(details = {}) {

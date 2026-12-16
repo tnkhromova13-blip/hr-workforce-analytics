@@ -131,7 +131,7 @@ test("business audit removes entries older than 36 months and keeps a rotation r
   }
 });
 
-test("published retention only lists old data and deletes it after explicit HR confirmation", async () => {
+test("published retention deletes an old logical upload with every correction after explicit HR confirmation", async () => {
   const context = await fixture();
   try {
     const old = context.storage.createUploadVersion(validVersion({
@@ -139,29 +139,39 @@ test("published retention only lists old data and deletes it after explicit HR c
       periods: ["2024-01"],
       metrics: [{ scopeCode: "A", metricCode: "headcount", periodType: "MONTH", periodId: "2024-01", value: 40, unit: "people" }]
     }));
+    const correction = context.storage.createUploadVersion(validVersion({
+      uploadId: old.uploadId,
+      correctionReason: "Исправление синтетического значения",
+      originalFilename: "synthetic-old-correction.json",
+      periods: ["2024-01"],
+      metrics: [{ scopeCode: "A", metricCode: "headcount", periodType: "MONTH", periodId: "2024-01", value: 41, unit: "people" }]
+    }));
     const current = context.storage.createUploadVersion(validVersion());
-    const oldFile = context.database.prepare("SELECT storage_key FROM original_files WHERE version_id = ?").get(old.versionId);
-    const oldPath = context.storage.storagePath(oldFile.storage_key);
-    assert.equal(existsSync(oldPath), true);
+    const oldFiles = context.database.prepare("SELECT storage_key FROM original_files WHERE version_id IN (?, ?) ORDER BY version_id").all(old.versionId, correction.versionId);
+    const oldPaths = oldFiles.map((file) => context.storage.storagePath(file.storage_key));
+    assert.equal(oldPaths.every((path) => existsSync(path)), true);
 
     const afterSetting = context.storage.setPublishedRetentionMonths(12, { userId: "test-hr", role: "HR" });
-    assert.equal(context.database.prepare("SELECT COUNT(*) AS count FROM upload_versions").get().count, 2);
-    assert.deepEqual(afterSetting.candidates.map((item) => item.id), [old.versionId]);
+    assert.equal(context.database.prepare("SELECT COUNT(*) AS count FROM upload_versions").get().count, 3);
+    assert.deepEqual(afterSetting.candidates.map((item) => item.id), [old.uploadId]);
+    assert.equal(afterSetting.candidates[0].kind, "UPLOAD");
+    assert.equal(afterSetting.candidates[0].versions.length, 2);
     assert.equal(afterSetting.candidates.some((item) => item.id === current.versionId), false);
-    assert.throws(() => context.storage.deleteRetentionCandidate({ kind: "UPLOAD_VERSION", id: old.versionId }, { userId: "test-hr", role: "HR" }), (error) => error.code === "CONFIRMATION_REQUIRED");
+    assert.throws(() => context.storage.deleteRetentionCandidate({ kind: "UPLOAD", id: old.uploadId }, { userId: "test-hr", role: "HR" }), (error) => error.code === "CONFIRMATION_REQUIRED");
 
-    const deleted = context.storage.deleteRetentionCandidate({ kind: "UPLOAD_VERSION", id: old.versionId, confirmation: "DELETE" }, { userId: "test-hr", role: "HR" });
+    const deleted = context.storage.deleteRetentionCandidate({ kind: "UPLOAD", id: old.uploadId, confirmation: "DELETE" }, { userId: "test-hr", role: "HR" });
     assert.equal(deleted.fileRemoved, true);
-    assert.equal(existsSync(oldPath), false);
+    assert.equal(oldPaths.every((path) => !existsSync(path)), true);
     assert.equal(context.database.prepare("SELECT COUNT(*) AS count FROM upload_versions").get().count, 1);
     assert.equal(context.database.prepare("SELECT COUNT(*) AS count FROM metric_values WHERE period_id = '2024-01'").get().count, 0);
-    assert.throws(() => context.storage.deleteRetentionCandidate({ kind: "UPLOAD_VERSION", id: current.versionId, confirmation: "DELETE" }, { userId: "test-hr", role: "HR" }), (error) => error.code === "NOT_RETENTION_CANDIDATE");
+    assert.throws(() => context.storage.deleteRetentionCandidate({ kind: "UPLOAD", id: current.uploadId, confirmation: "DELETE" }, { userId: "test-hr", role: "HR" }), (error) => error.code === "NOT_RETENTION_CANDIDATE");
     assert.ok(context.storage.getSummary({ userId: "test-hr", role: "HR" }).audit.some((entry) => entry.action === "PUBLISHED_DATA_DELETED"));
 
     context.database.close();
     context.database = openBusinessDatabase(context.databasePath, { now: () => new Date("2026-11-14T09:00:00Z") });
     context.storage = createBusinessStorage(context.database, { storageRoot: context.storageRoot, maxFileBytes: 1024 * 1024, logger: silentLogger, now: () => new Date("2026-11-14T09:00:00Z") });
     assert.equal(context.database.prepare("SELECT COUNT(*) AS count FROM upload_versions WHERE id = ?").get(old.versionId).count, 0);
+    assert.equal(context.database.prepare("SELECT COUNT(*) AS count FROM upload_versions WHERE id = ?").get(correction.versionId).count, 0);
     assert.equal(context.database.prepare("SELECT COUNT(*) AS count FROM upload_versions WHERE id = ?").get(current.versionId).count, 1);
     assert.equal(context.storage.verifyIntegrity().checkedFiles, 1);
   } finally {

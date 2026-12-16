@@ -17,14 +17,6 @@ for (const form of document.querySelectorAll("[data-loading-form]")) {
   });
 }
 
-for (const periodType of document.querySelectorAll('select[name="periodType"]')) {
-  periodType.addEventListener("change", () => {
-    const form = periodType.form;
-    const comparison = form?.querySelector('select[name="compare"]');
-    if (comparison) comparison.value = "";
-  });
-}
-
 const sidebarToggle = document.querySelector("[data-sidebar-toggle]");
 const appShell = sidebarToggle?.closest(".app-shell");
 if (sidebarToggle && appShell) {

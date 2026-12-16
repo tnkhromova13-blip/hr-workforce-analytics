@@ -404,9 +404,12 @@ test("three roles can use the dashboard while planning remains unavailable", asy
     assert.match(dashboardHtml, /Период: январь — сентябрь 2026/u);
     assert.match(dashboardHtml, /name="month"/u);
     assert.match(dashboardHtml, /name="year"/u);
-    assert.match(dashboardHtml, /name="periodType"/u);
+    assert.doesNotMatch(dashboardHtml, /name="periodType"|>Режим</u);
     assert.match(dashboardHtml, /name="compare"/u);
+    assert.match(dashboardHtml, /<option value="2025-09"[^>]*>Сентябрь 2025<\/option>/u);
     assert.match(dashboardHtml, /Сентябрь 2026 и Август 2026/u);
+    assert.match(dashboardHtml, /class="comparison-value"><strong>/u);
+    assert.doesNotMatch(dashboardHtml, /<td>Вакансии<\/td>|<td>План укомплектованности<\/td>|<td>Плановая численность<\/td>/u);
     assert.match(dashboardHtml, /Численность на конец месяца/u);
     assert.match(dashboardHtml, /Приёмы и увольнения по месяцам/u);
     assert.match(dashboardHtml, /class="dashboard-line-chart"/u);
@@ -442,8 +445,7 @@ test("three roles can use the dashboard while planning remains unavailable", asy
     const clientScript = await fetch(`${baseUrl}/auth.js`);
     const clientScriptText = await clientScript.text();
     assert.match(clientScriptText, /hr-analytics-sidebar-collapsed/u);
-    assert.match(clientScriptText, /select\[name="periodType"\]/u);
-    assert.match(clientScriptText, /comparison\.value = ""/u);
+    assert.doesNotMatch(clientScriptText, /select\[name="periodType"\]|comparison\.value = ""/u);
     assert.match(stylesheetText, /\.dashboard-kpi\.green/u);
     assert.match(stylesheetText, /\.dashboard-kpi\.blue/u);
     assert.match(stylesheetText, /\.dashboard-total\.yellow/u);
@@ -459,6 +461,8 @@ test("three roles can use the dashboard while planning remains unavailable", asy
     assert.match(stylesheetText, /\.tenure-2\{background:#52b8ff\}/u);
     assert.match(stylesheetText, /\.turnover-deviation\.favorable strong\{color:#62d6a5\}/u);
     assert.match(stylesheetText, /\.turnover-deviation\.unfavorable strong\{color:#f59e5b\}/u);
+    assert.match(stylesheetText, /\.dashboard-comparison \.comparison-value strong\{[^}]*font-size:14px[^}]*font-weight:700/u);
+    assert.match(stylesheetText, /\.director-overview \.director-value[^\n]*font-size:14px[^\n]*font-weight:700/u);
     assert.doesNotMatch(dashboardHtml, /class="vacancy-groups"/u);
     assert.match(stylesheetText, /@media\(max-width:600px\)\{\.dashboard-filter-form\{grid-template-columns:1fr\}/u);
 
@@ -483,20 +487,18 @@ test("three roles can use the dashboard while planning remains unavailable", asy
     assert.match(directorDashboardHtml, /Период: январь — сентябрь 2026 · Компания/u);
     assert.match(directorDashboardHtml, /Подразделение A/u);
     assert.match(directorDashboardHtml, /Подразделение B/u);
-    assert.match(directorDashboardHtml, /Сводка исполнительного директора/u);
-    assert.match(directorDashboardHtml, /Компания и подразделения/u);
+    assert.match(directorDashboardHtml, /Сводка по подразделениям/u);
+    assert.doesNotMatch(directorDashboardHtml, /Сводка исполнительного директора|Компания и подразделения/u);
+    assert.match(directorDashboardHtml, /class="director-value"/u);
+    assert.match(directorDashboardHtml, /<div class="profile-card">[\s\S]*?<strong>Демидов Игорь<\/strong>[\s\S]*?<\/div><\/div>/u);
+    assert.doesNotMatch(directorDashboardHtml, /<div class="profile-card">[\s\S]*?>ИД<\/span>/u);
 
     const annualDashboard = await fetch(`${baseUrl}/dashboard?department=COMPANY&periodType=YEAR&year=2026&compare=2025`, { headers: { cookie: directorCookie } });
     assert.equal(annualDashboard.status, 200);
     const annualHtml = await annualDashboard.text();
-    assert.match(annualHtml, /<option value="YEAR" selected>Год<\/option>/u);
-    assert.doesNotMatch(annualHtml, /name="month"/u);
-    assert.match(annualHtml, /Период: 2026 год · Компания/u);
-    assert.match(annualHtml, /Численность на конец года/u);
-    assert.match(annualHtml, /Принято за год/u);
-    assert.match(annualHtml, /Численность персонала по годам/u);
-    assert.match(annualHtml, /2026 год и 2025 год/u);
-    assert.match(annualHtml, /Сводка исполнительного директора/u);
+    assert.doesNotMatch(annualHtml, /name="periodType"|Численность на конец года|Численность персонала по годам/u);
+    assert.match(annualHtml, /name="month"/u);
+    assert.match(annualHtml, /Сводка по подразделениям/u);
 
     const missingComparison = await fetch(`${baseUrl}/dashboard?period=2026-09&compare=2024-09`, { headers: { cookie: directorCookie } });
     assert.match(await missingComparison.text(), /Нет данных/u);
@@ -550,7 +552,7 @@ test("only HR can change retention settings and current published data cannot be
 
     const protectedDelete = await fetch(`${baseUrl}/uploads/retention/delete`, {
       method: "POST", redirect: "manual", headers: { cookie: hrCookie, "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ csrf, kind: "UPLOAD_VERSION", id: "seed-director-history-v1", confirmation: "DELETE" })
+      body: new URLSearchParams({ csrf, kind: "UPLOAD", id: "seed-director-history", confirmation: "DELETE" })
     });
     assert.equal(protectedDelete.status, 303);
     const protectedResult = await fetch(`${baseUrl}${protectedDelete.headers.get("location")}`, { headers: { cookie: hrCookie } });

@@ -58,6 +58,15 @@ export function createWorkforceService(database, { logger, now = () => new Date(
       AND (u.is_synthetic = 0 OR NOT EXISTS (SELECT 1 FROM uploads real_upload WHERE real_upload.is_synthetic = 0))
     ORDER BY year DESC
   `);
+  const availablePeriodsForScope = database.prepare(`
+    SELECT DISTINCT m.period_id
+    FROM metric_values m
+    JOIN upload_versions v ON v.id = m.version_id
+    JOIN uploads u ON u.id = v.upload_id
+    WHERE m.scope_code = ? AND m.period_type = ?
+      AND (u.is_synthetic = 0 OR NOT EXISTS (SELECT 1 FROM uploads real_upload WHERE real_upload.is_synthetic = 0))
+    ORDER BY m.period_id DESC
+  `);
   const latestVacancyMetric = database.prepare(`
     SELECT m.period_id, m.value, v.created_at AS published_at FROM metric_values m
     JOIN upload_versions v ON v.id = m.version_id JOIN uploads u ON u.id = v.upload_id
@@ -191,9 +200,10 @@ export function createWorkforceService(database, { logger, now = () => new Date(
         : null;
       const terminationReasons = periodType === "MONTH" ? terminationReasonSummary(scopeCode, periodId) : { total: 0, tenureGroups: [], reasons: [] };
       const availableYears = availableYearsForScope.all(scopeCode).map((item) => item.year);
+      const availablePeriods = availablePeriodsForScope.all(scopeCode, periodType).map((item) => item.period_id);
       const updatedAt = metrics.map((item) => item.publishedAt).filter(Boolean).sort().at(-1) || null;
       logger?.info("dashboard_read", "Данные дашборда получены", { userId: requester.userId, role: requester.role, scopeCode, periodType, periodId });
-      const result = { scopeCode, periodType, periodId, compareId, availableYears, metrics, vacancies, vacancySnapshot, yearToDateMetrics, turnoverPlanYtd, terminationReasons, updatedAt };
+      const result = { scopeCode, periodType, periodId, compareId, availableYears, availablePeriods, metrics, vacancies, vacancySnapshot, yearToDateMetrics, turnoverPlanYtd, terminationReasons, updatedAt };
       dashboardCache.set(cacheKey, { value: result, expiresAt: now().getTime() + 5 * 60 * 1000 });
       if (dashboardCache.size > 1000) dashboardCache.clear();
       return result;

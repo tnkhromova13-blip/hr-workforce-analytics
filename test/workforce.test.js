@@ -66,6 +66,8 @@ test("dashboard returns published values, comparison and vacancy snapshots", asy
     assert.equal(result.yearToDateMetrics.find((item) => item.code === "turnover").value, 27);
     assert.equal(result.metrics.find((item) => item.code === "turnover_plan").value, 5);
     assert.equal(result.turnoverPlanYtd, 10);
+    assert.ok(result.availablePeriods.includes("2026-09"));
+    assert.ok(result.availablePeriods.includes("2025-09"));
     assert.equal(result.terminationReasons.total, 2);
     assert.equal(result.terminationReasons.reasons[0].reason, "Не устраивает ЗП");
     assert.equal(result.terminationReasons.reasons[0].total, 2);
