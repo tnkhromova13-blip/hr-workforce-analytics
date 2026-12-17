@@ -70,6 +70,225 @@ git check-ignore -v -- .env
 git remote -v
 ```
 
+## Пошаговый запуск на Linux с Nginx
+
+Ниже приведён пример для Debian/Ubuntu. Он использует готовые шаблоны из каталога `deploy` и предполагает, что доменное имя, Linux-сервер и HTTPS-сертификат уже согласованы. Приложение не следует открывать напрямую в интернет: Node.js слушает только `127.0.0.1:4173`, а внешние запросы принимает Nginx по HTTPS.
+
+### 1. Подготовить сервер
+
+Войдите на сервер под пользователем с правами `sudo`, обновите пакеты и установите Git, Nginx и `curl`:
+
+```bash
+sudo apt update
+sudo apt install -y git nginx curl
+```
+
+Установите Node.js 24 из согласованного для вашей организации репозитория пакетов, затем проверьте версии:
+
+```bash
+node --version
+git --version
+nginx -v
+```
+
+Команда `node --version` должна показать версию `v24.x`. Проект не требует установки npm-пакетов.
+
+### 2. Создать системного пользователя и каталоги
+
+```bash
+sudo useradd --system --home /var/lib/hr-analytics --shell /usr/sbin/nologin hr-analytics
+sudo install -d -o root -g root -m 0755 /opt/hr-analytics
+sudo install -d -o hr-analytics -g hr-analytics -m 0700 /var/lib/hr-analytics/data
+sudo install -d -o hr-analytics -g hr-analytics -m 0700 /var/lib/hr-analytics/storage/originals
+sudo install -d -o hr-analytics -g hr-analytics -m 0700 /var/log/hr-analytics
+sudo install -d -o root -g hr-analytics -m 0750 /etc/hr-analytics
+```
+
+Учётная запись `hr-analytics` не имеет интерактивного входа. Исходный код принадлежит `root`, а сервис может изменять только данные в `/var/lib/hr-analytics` и журналы в `/var/log/hr-analytics`.
+
+### 3. Скопировать приложение
+
+Для приватного GitHub-репозитория заранее настройте deploy key для системного администратора сервера, не записывая закрытый ключ или токен в команду и README. Затем клонируйте проверенную ветку по SSH:
+
+```bash
+sudo git clone --branch review-fixes --single-branch \
+  git@github.com:tnkhromova13-blip/hr-workforce-analytics.git \
+  /opt/hr-analytics/current
+sudo chown -R root:root /opt/hr-analytics/current
+sudo find /opt/hr-analytics/current -type d -exec chmod 0755 {} \;
+sudo find /opt/hr-analytics/current -type f -exec chmod 0644 {} \;
+```
+
+Перед запуском проверьте код:
+
+```bash
+cd /opt/hr-analytics/current
+node --check src/server.js
+node --test
+```
+
+### 4. Настроить production-окружение
+
+Скопируйте шаблон и откройте конфигурацию:
+
+```bash
+sudo install -o root -g hr-analytics -m 0640 \
+  /opt/hr-analytics/current/deploy/hr-analytics.env.example \
+  /etc/hr-analytics/hr-analytics.env
+sudo nano /etc/hr-analytics/hr-analytics.env
+```
+
+Обязательно замените `PUBLIC_ORIGIN=https://hr.example.ru` на реальный HTTPS-адрес. Оставьте следующие защитные значения:
+
+```dotenv
+APP_ENV=production
+HOST=127.0.0.1
+PORT=4173
+TRUST_PROXY=true
+SEED_TEST_USERS=false
+SEED_BUSINESS_DATA=false
+```
+
+Не добавляйте пароли, токены и ключ резервного копирования в Git. Нельзя включать `SEED_TEST_USERS` в production.
+
+Для восстановления пароля заполните параметры корпоративного SMTP. Используйте порт `587` с `starttls` либо порт `465` с `tls`; сертификат SMTP-сервера проверяется обязательно:
+
+```dotenv
+SMTP_ENABLED=true
+SMTP_HOST=smtp.company.ru
+SMTP_PORT=587
+SMTP_SECURITY=starttls
+SMTP_USER=hr-analytics@company.ru
+SMTP_PASSWORD=ЗАДАЙТЕ_ТОЛЬКО_НА_СЕРВЕРЕ
+SMTP_FROM=hr-analytics@company.ru
+SMTP_FROM_NAME=HR аналитика
+SMTP_CLIENT_NAME=hr.company.ru
+SMTP_TIMEOUT_MS=10000
+PASSWORD_RESET_MINUTES=30
+```
+
+У сервисной учётной записи должен быть разрешён исходящий доступ только к указанному корпоративному SMTP. Файл `/etc/hr-analytics/hr-analytics.env` сохраняйте с правами `0640 root:hr-analytics`. После настройки запросите ссылку на тестовой учётной записи и проверьте в разделе HR «Пользователи» журнал отправки писем. Текст письма, пароль и токен в журнал не сохраняются.
+
+Поддерживаются SMTP AUTH PLAIN/LOGIN и корпоративный relay без авторизации; передача всегда защищена `STARTTLS` или TLS. Если сертификат SMTP выпущен внутренним удостоверяющим центром, добавьте `NODE_EXTRA_CA_CERTS=/путь/к/corporate-ca.pem` в production-файл окружения. Проверку сертификата отключать нельзя.
+
+### 5. Создать первого HR-администратора
+
+Этот шаг нужен только для новой пустой базы. На уже работающей установке новых пользователей создаёт HR в разделе «Пользователи».
+
+Если приложение уже запущено, сначала остановите его. Затем запустите одноразовую команду от системной учётной записи приложения:
+
+```bash
+sudo systemctl stop hr-analytics.service 2>/dev/null || true
+cd /opt/hr-analytics/current
+sudo -u hr-analytics node scripts/create-initial-admin.js \
+  --env /etc/hr-analytics/hr-analytics.env
+```
+
+Команда запросит имя, фамилию, рабочую почту и логин. Первый пользователь всегда создаётся с ролью HR и доступом «Компания». Временный пароль показывается один раз, действует 72 часа и должен быть заменён при первом входе.
+
+Скрипт откажется работать, если в базе уже существует хотя бы один пользователь. Не включайте тестовое заполнение и не редактируйте SQLite вручную.
+
+### 6. Установить и запустить systemd-службу
+
+```bash
+sudo install -o root -g root -m 0644 \
+  /opt/hr-analytics/current/deploy/hr-analytics.service \
+  /etc/systemd/system/hr-analytics.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now hr-analytics.service
+sudo systemctl status hr-analytics.service --no-pager
+```
+
+Проверьте приложение на самом сервере:
+
+```bash
+curl --fail http://127.0.0.1:4173/health/live
+curl --fail http://127.0.0.1:4173/health/ready
+```
+
+Если служба не запустилась, посмотрите журнал:
+
+```bash
+sudo journalctl -u hr-analytics.service -n 100 --no-pager
+```
+
+### 7. Установить HTTPS-сертификат
+
+Разместите сертификат и закрытый ключ, полученные утверждённым способом, в каталоге, указанном в Nginx-конфигурации. Пример путей готового шаблона:
+
+```text
+/etc/pki/hr-analytics/fullchain.pem
+/etc/pki/hr-analytics/private.key
+```
+
+Закрытый ключ должен читаться только `root`. Не запускайте внешний production-доступ без действующего HTTPS-сертификата.
+
+### 8. Настроить Nginx
+
+Скопируйте шаблон сайта:
+
+```bash
+sudo cp /opt/hr-analytics/current/deploy/nginx.conf.example \
+  /etc/nginx/sites-available/hr-analytics
+sudo nano /etc/nginx/sites-available/hr-analytics
+```
+
+Замените `hr.example.ru` на реальный домен и при необходимости исправьте пути к сертификату. Затем включите сайт и проверьте конфигурацию:
+
+```bash
+sudo ln -s /etc/nginx/sites-available/hr-analytics \
+  /etc/nginx/sites-enabled/hr-analytics
+sudo nginx -t
+sudo systemctl reload nginx
+```
+
+На системах без `sites-available` сохраните конфигурацию как `/etc/nginx/conf.d/hr-analytics.conf`. Параметр `client_max_body_size 11m` согласован с максимальным размером загружаемого Excel-файла. Одноразовый токен находится после `#` в почтовой ссылке, поэтому браузер не передаёт его Nginx и он не попадает в access log.
+
+### 9. Ограничить сетевой доступ
+
+Откройте снаружи только SSH по правилам вашей организации и HTTPS. Порт `4173` не должен быть доступен извне. Пример для UFW — выполняйте только после проверки, что доступ по SSH разрешён:
+
+```bash
+sudo ufw allow OpenSSH
+sudo ufw allow 'Nginx HTTPS'
+sudo ufw enable
+sudo ufw status
+```
+
+### 10. Проверить внешний вход
+
+Откройте в браузере:
+
+```text
+https://ВАШ_ДОМЕН/login
+```
+
+Дополнительно проверьте с рабочей станции:
+
+```bash
+curl --fail https://ВАШ_ДОМЕН/health/live
+curl --fail https://ВАШ_ДОМЕН/health/ready
+```
+
+После входа администратором проверьте загрузку Excel, открытие дашборда и разграничение доступа к подразделениям. Не используйте реальные данные до завершения приёмки, резервного копирования и проверки восстановления.
+
+### 11. Обновить приложение
+
+Перед обновлением сделайте согласованную резервную копию. Затем остановите сервис, получите проверенную ветку, запустите тесты и снова включите службу:
+
+```bash
+sudo systemctl stop hr-analytics.service
+cd /opt/hr-analytics/current
+sudo git fetch --prune origin
+sudo git checkout review-fixes
+sudo git pull --ff-only origin review-fixes
+node --test
+sudo systemctl start hr-analytics.service
+curl --fail http://127.0.0.1:4173/health/ready
+```
+
+Если проверка не проходит, не открывайте доступ пользователям. Верните предыдущую проверенную версию приложения и совместимую резервную копию по инструкции [закрытого контура](deploy/README.md).
+
 ## Локальные данные и резервные копии
 
 Правила в `.gitignore` покрывают локальную конфигурацию, базы, папки `data/`, `storage/`, `uploads/`, `user-files/`, `backups/`, `logs/` и распространённые форматы выгрузок. `data/auth.sqlite` хранит авторизацию, `data/business.sqlite` — версии показателей, вакансий и планов, `storage/originals` — оригиналы по внутренним идентификаторам. Для этапа 8 добавлены команды зашифрованного согласованного копирования и восстановления только в отдельную пустую среду.

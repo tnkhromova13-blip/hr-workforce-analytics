@@ -1,8 +1,10 @@
 import { setTimeout as wait } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { createApp } from "./app.js";
 import { openAuthDatabase } from "./auth/database.js";
 import { createAuthService } from "./auth/service.js";
 import { createAdminService } from "./auth/admin.js";
+import { createRecoveryService } from "./auth/recovery.js";
 import { openBusinessDatabase } from "./business/database.js";
 import { createBusinessStorage } from "./business/storage.js";
 import { createWorkforceService } from "./business/workforce.js";
@@ -10,6 +12,7 @@ import { createImportService } from "./import/service.js";
 import { loadConfig } from "./config.js";
 import { createLogger } from "./logger.js";
 import { createBrandingService } from "./branding.js";
+import { createMailService } from "./mail/service.js";
 
 async function checkDependency(config, logger) {
   if (!config.dependencyUrl) return;
@@ -50,9 +53,13 @@ export async function start({ envPath = ".env", processEnv = process.env, output
     database = openAuthDatabase(config.databasePath, { seedTestUsers: config.seedTestUsers });
     const auth = createAuthService(database, { sessionIdleMinutes: config.sessionIdleMinutes });
     const admin = createAdminService(database);
+    const recovery = createRecoveryService(database, { tokenLifetimeMinutes: config.passwordResetMinutes });
+    const mailer = createMailService({ database, config, logger });
     const userRetention = admin.anonymizeExpiredArchivedUsers();
     const adminAuditRetention = admin.cleanupExpiredAudit();
-    logger.info("auth_database_ready", "База авторизации готова", { migrations: 4, seedEnabled: config.seedTestUsers, anonymizedCount: userRetention.anonymizedCount, removedCount: adminAuditRetention.removedCount });
+    const expiredResetTokens = recovery.cleanupExpired();
+    const expiredMailEntries = mailer.cleanupExpired();
+    logger.info("auth_database_ready", "База авторизации готова", { migrations: 5, seedEnabled: config.seedTestUsers, anonymizedCount: userRetention.anonymizedCount, removedCount: adminAuditRetention.removedCount + expiredResetTokens + expiredMailEntries });
     businessDatabase = openBusinessDatabase(config.businessDatabasePath);
     const businessStorage = createBusinessStorage(businessDatabase, {
       storageRoot: config.fileStoragePath,
@@ -73,6 +80,8 @@ export async function start({ envPath = ".env", processEnv = process.env, output
         const result = admin.anonymizeExpiredArchivedUsers();
         const adminAuditResult = admin.cleanupExpiredAudit();
         const businessAuditResult = businessStorage.cleanupBusinessAudit();
+        recovery.cleanupExpired();
+        mailer.cleanupExpired();
         if (result.anonymizedCount) logger.info("archived_users_anonymized", "Архивные пользователи обезличены", { anonymizedCount: result.anonymizedCount });
         if (adminAuditResult.removedCount) logger.info("admin_audit_rotated", "Старые записи административного аудита удалены", { removedCount: adminAuditResult.removedCount });
         if (businessAuditResult.removedCount) logger.info("business_audit_rotated", "Старые записи бизнес-аудита удалены", { removedCount: businessAuditResult.removedCount });
@@ -82,7 +91,7 @@ export async function start({ envPath = ".env", processEnv = process.env, output
     }, 24 * 60 * 60 * 1000);
     userRetentionTimer.unref?.();
 
-    const server = createApp({ config, logger, auth, admin, businessStorage, importer, workforce, branding });
+    const server = createApp({ config, logger, auth, admin, recovery, mailer, businessStorage, importer, workforce, branding });
     await new Promise((resolve, reject) => {
       server.once("listening", resolve);
       server.once("error", reject);
@@ -93,7 +102,7 @@ export async function start({ envPath = ".env", processEnv = process.env, output
       environment: config.appEnv,
       url: `http://${config.host}:${config.port}`
     });
-    return { server, config, logger, database, businessDatabase, importer, userRetentionTimer };
+    return { server, config, logger, database, businessDatabase, importer, mailer, userRetentionTimer };
   } catch (error) {
     if (userRetentionTimer) clearInterval(userRetentionTimer);
     importer?.close();
@@ -110,11 +119,12 @@ export async function start({ envPath = ".env", processEnv = process.env, output
 function installShutdownHandlers(runtime) {
   const shutdown = (signal) => {
     runtime.logger.info("shutdown_started", "Остановка приложения", { signal });
-    runtime.server.close((error) => {
+    runtime.server.close(async (error) => {
       if (error) {
         runtime.logger.error("shutdown_failed", "Не удалось корректно остановить приложение", { errorName: error.name });
         process.exitCode = 1;
       } else {
+        await runtime.mailer?.close();
         if (runtime.userRetentionTimer) clearInterval(runtime.userRetentionTimer);
         runtime.importer?.close();
         runtime.businessDatabase.close();
@@ -127,7 +137,7 @@ function installShutdownHandlers(runtime) {
   process.once("SIGTERM", () => shutdown("SIGTERM"));
 }
 
-if (process.argv[1] && import.meta.url === new URL(`file:///${process.argv[1].replaceAll("\\", "/")}`).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   start().then(installShutdownHandlers).catch(() => {
     process.exitCode = 1;
   });

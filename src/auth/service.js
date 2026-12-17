@@ -146,6 +146,8 @@ export function createAuthService(database, { sessionIdleMinutes = 30, now = () 
         .run(user.id, session.tokenHash);
       database.prepare("UPDATE sessions SET csrf_token = ?, last_seen_at = ? WHERE token_hash = ?")
         .run(randomBytes(24).toString("base64url"), currentTime, session.tokenHash);
+      database.prepare("UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL")
+        .run(currentTime, user.id);
       database.exec("COMMIT");
     } catch (error) {
       database.exec("ROLLBACK");

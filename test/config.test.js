@@ -48,6 +48,8 @@ test("validateConfig accepts the current local configuration", () => {
   assert.equal(config.loginSourceLimit, 30);
   assert.equal(config.recoverySourceLimit, 10);
   assert.equal(config.backupMaxAgeHours, 24);
+  assert.equal(config.smtpEnabled, false);
+  assert.equal(config.passwordResetMinutes, 30);
 });
 
 test("validateConfig explains a missing required setting", () => {
@@ -63,6 +65,19 @@ test("validateConfig rejects invalid authentication settings", () => {
   assert.throws(() => validateConfig({ ...validValues, SESSION_IDLE_MINUTES: "0" }), /SESSION_IDLE_MINUTES/u);
   assert.throws(() => validateConfig({ ...validValues, SEED_TEST_USERS: "yes" }), /true или false/u);
   assert.throws(() => validateConfig({ ...validValues, SEED_BUSINESS_DATA: "yes" }), /true или false/u);
+});
+
+test("SMTP configuration requires TLS, sender and complete credentials", () => {
+  assert.throws(() => validateConfig({ ...validValues, SMTP_ENABLED: "true" }), /SMTP_HOST/u);
+  assert.throws(() => validateConfig({ ...validValues, SMTP_ENABLED: "true", SMTP_HOST: "smtp.local", SMTP_FROM: "wrong" }), /SMTP_FROM/u);
+  assert.throws(() => validateConfig({ ...validValues, SMTP_SECURITY: "plain" }), /starttls/u);
+  assert.throws(() => validateConfig({ ...validValues, SMTP_USER: "mailer" }), /заполнены вместе/u);
+  assert.throws(() => validateConfig({ ...validValues, SMTP_PORT: "70000" }), /SMTP_PORT/u);
+  assert.throws(() => validateConfig({ ...validValues, PASSWORD_RESET_MINUTES: "61" }), /1 до 60/u);
+  assert.throws(() => validateConfig({ ...validValues, SMTP_CLIENT_NAME: "bad name" }), /SMTP_CLIENT_NAME/u);
+  const smtp = validateConfig({ ...validValues, SMTP_ENABLED: "true", SMTP_HOST: "smtp.local", SMTP_FROM: "hr@example.local", SMTP_USER: "mailer", SMTP_PASSWORD: "secret" });
+  assert.equal(smtp.smtpPort, 587);
+  assert.equal(smtp.smtpSecurity, "starttls");
 });
 
 test("production requires HTTPS and disables synthetic seed data", () => {

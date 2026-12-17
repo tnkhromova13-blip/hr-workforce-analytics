@@ -8,6 +8,19 @@ for (const button of document.querySelectorAll("[data-password-toggle]")) {
   });
 }
 
+if (location.pathname === "/reset-password" && location.hash.startsWith("#")) {
+  const token = new URLSearchParams(location.hash.slice(1)).get("token");
+  history.replaceState(null, "", "/reset-password");
+  if (token) {
+    fetch("/reset-password/claim", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token }),
+      credentials: "same-origin"
+    }).then(() => location.replace("/reset-password"), () => location.replace("/reset-password"));
+  }
+}
+
 for (const form of document.querySelectorAll("[data-loading-form]")) {
   form.addEventListener("submit", () => {
     form.setAttribute("aria-busy", "true");

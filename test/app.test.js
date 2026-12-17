@@ -8,6 +8,7 @@ import { createApp } from "../src/app.js";
 import { openAuthDatabase } from "../src/auth/database.js";
 import { createAuthService } from "../src/auth/service.js";
 import { createAdminService } from "../src/auth/admin.js";
+import { createRecoveryService } from "../src/auth/recovery.js";
 import { openBusinessDatabase } from "../src/business/database.js";
 import { createBusinessStorage } from "../src/business/storage.js";
 import { createWorkforceService } from "../src/business/workforce.js";
@@ -37,14 +38,17 @@ async function withServer(run, configOverrides = {}) {
   const logger = createLogger("INFO", silentOutput);
   const branding = createBrandingService({ logoPath: join(storageDirectory, "branding-logo.bin"), logger });
   const admin = createAdminService(database);
+  const recovery = createRecoveryService(database, { now: () => new Date("2026-11-14T09:00:00Z"), tokenLifetimeMinutes: 30 });
+  const sentMail = [];
+  const mailer = { async sendRecovery(request, resetUrl) { sentMail.push({ request, resetUrl }); }, listDeliveries() { return []; } };
   const importer = createImportService({ businessStorage, logger });
   const workforce = createWorkforceService(businessDatabase, { logger, now: () => new Date("2026-11-14T09:00:00Z") });
-  const server = createApp({ config: { ...config, ...configOverrides }, logger, auth, admin, businessStorage, importer, workforce, branding, startedAt: new Date("2026-11-14T09:00:00Z") });
+  const server = createApp({ config: { ...config, ...configOverrides }, logger, auth, admin, recovery, mailer, businessStorage, importer, workforce, branding, startedAt: new Date("2026-11-14T09:00:00Z") });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
   try {
-    await run(`http://127.0.0.1:${address.port}`);
+    await run(`http://127.0.0.1:${address.port}`, { database, auth, sentMail });
   } finally {
     await new Promise((resolve) => server.close(resolve));
     businessDatabase.close();
@@ -104,6 +108,83 @@ test("production rejects foreign origins and limits automated authentication req
     const limitedRecovery = await fetch(`${baseUrl}/forgot-password`, { method: "POST", headers: { origin: "https://hr.example.ru", "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ identifier: "unknown" }) });
     assert.equal(limitedRecovery.status, 429);
   }, { appEnv: "production", publicOrigin: "https://hr.example.ru", loginSourceLimit: 2, recoverySourceLimit: 1, rateLimitWindowSeconds: 60 });
+});
+
+test("email recovery link changes the password once without exposing the account", async () => {
+  await withServer(async (baseUrl, { database, auth, sentMail }) => {
+    const activeSession = auth.login("manager.a.test", "Manager2026Pass");
+    assert.equal(activeSession.status, "success");
+    const requested = await fetch(`${baseUrl}/forgot-password`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ identifier: "manager.a.test@example.local" })
+    });
+    assert.equal(requested.status, 303);
+    assert.equal(requested.headers.get("location"), "/forgot-password?sent=1");
+    assert.equal(sentMail.length, 1);
+    const unknown = await fetch(`${baseUrl}/forgot-password`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ identifier: "missing@example.local" })
+    });
+    assert.equal(unknown.status, requested.status);
+    assert.equal(unknown.headers.get("location"), requested.headers.get("location"));
+    assert.equal(sentMail.length, 1);
+    const resetUrl = new URL(sentMail[0].resetUrl);
+    const token = new URLSearchParams(resetUrl.hash.slice(1)).get("token");
+    assert.ok(token);
+    assert.notEqual(database.prepare("SELECT token_hash FROM password_reset_tokens").get().token_hash, token);
+
+    const claim = await fetch(`${baseUrl}/reset-password/claim`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token }) });
+    assert.equal(claim.status, 204);
+    const recoveryCookie = claim.headers.get("set-cookie").split(";")[0];
+    const form = await fetch(`${baseUrl}/reset-password`, { headers: { cookie: recoveryCookie } });
+    assert.equal(form.status, 200);
+    const formHtml = await form.text();
+    assert.match(formHtml, /Сохранить новый пароль/u);
+    assert.ok(!formHtml.includes(token));
+
+    const mismatch = await fetch(`${baseUrl}/reset-password`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: recoveryCookie },
+      body: new URLSearchParams({ newPassword: "NewPassword2026", repeatedPassword: "OtherPassword2026" })
+    });
+    assert.equal(mismatch.status, 422);
+    assert.match(await mismatch.text(), /Пароли не совпадают/u);
+
+    const reset = await fetch(`${baseUrl}/reset-password`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: recoveryCookie },
+      body: new URLSearchParams({ newPassword: "NewPassword2026", repeatedPassword: "NewPassword2026" })
+    });
+    assert.equal(reset.status, 200);
+    assert.match(await reset.text(), /Новый пароль сохранён/u);
+    assert.equal(auth.getSession(activeSession.session.token), null);
+
+    const reused = await fetch(`${baseUrl}/reset-password`, { headers: { cookie: recoveryCookie } });
+    assert.match(await reused.text(), /Ссылка недействительна/u);
+    assert.equal((await fetch(`${baseUrl}/login`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ login: "manager.a.test", password: "Manager2026Pass" }) })).status, 401);
+    assert.equal((await fetch(`${baseUrl}/login`, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ login: "manager.a.test", password: "NewPassword2026" }) })).status, 303);
+  });
+});
+
+test("production recovery uses the public HTTPS origin and a Secure token cookie", async () => {
+  await withServer(async (baseUrl, { sentMail }) => {
+    const response = await fetch(`${baseUrl}/forgot-password`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { origin: "https://hr.example.ru", "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ identifier: "manager.a.test" })
+    });
+    assert.equal(response.status, 303);
+    assert.equal(sentMail.length, 1);
+    assert.match(sentMail[0].resetUrl, /^https:\/\/hr\.example\.ru\/reset-password#token=/u);
+    const token = new URLSearchParams(new URL(sentMail[0].resetUrl).hash.slice(1)).get("token");
+    const claim = await fetch(`${baseUrl}/reset-password/claim`, { method: "POST", headers: { origin: "https://hr.example.ru", "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token }) });
+    assert.match(claim.headers.get("set-cookie"), /HttpOnly; SameSite=Strict; Max-Age=1800; Secure/u);
+  }, { appEnv: "production", publicOrigin: "https://hr.example.ru", passwordResetMinutes: 30 });
 });
 
 test("readiness reports a missing or stale backup without exposing paths", async () => {

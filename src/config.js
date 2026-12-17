@@ -99,6 +99,25 @@ export function validateConfig(values) {
   if (appEnv === "production" && (seedTestUsers === "true" || seedBusinessData === "true")) throw new Error("Тестовое начальное заполнение запрещено в production");
   const sessionIdleMinutes = readPositiveInteger(values, "SESSION_IDLE_MINUTES", 30);
   if (appEnv === "production" && sessionIdleMinutes > 30) throw new Error("В production SESSION_IDLE_MINUTES не может превышать 30");
+  const smtpEnabled = (values.SMTP_ENABLED || "false").toLowerCase();
+  if (!new Set(["true", "false"]).has(smtpEnabled)) throw new Error("Настройка SMTP_ENABLED должна быть true или false");
+  const smtpSecurity = (values.SMTP_SECURITY || "starttls").toLowerCase();
+  if (!new Set(["starttls", "tls"]).has(smtpSecurity)) throw new Error("Настройка SMTP_SECURITY должна быть starttls или tls");
+  const smtpPort = readPositiveInteger(values, "SMTP_PORT", smtpSecurity === "tls" ? 465 : 587);
+  if (smtpPort > 65535) throw new Error("Настройка SMTP_PORT должна быть в диапазоне от 1 до 65535");
+  const smtpUser = values.SMTP_USER?.trim() || "";
+  const smtpPassword = values.SMTP_PASSWORD || "";
+  if (Boolean(smtpUser) !== Boolean(smtpPassword)) throw new Error("SMTP_USER и SMTP_PASSWORD должны быть заполнены вместе");
+  const smtpHost = values.SMTP_HOST?.trim() || "";
+  const smtpFrom = values.SMTP_FROM?.trim() || "";
+  const smtpClientName = values.SMTP_CLIENT_NAME?.trim() || "localhost";
+  if (!/^[a-zA-Z0-9.-]+$/u.test(smtpClientName)) throw new Error("SMTP_CLIENT_NAME должен содержать только буквы, цифры, точки и дефисы");
+  if (smtpEnabled === "true") {
+    if (!smtpHost) throw new Error("При включённой почте заполните SMTP_HOST");
+    if (!/^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/u.test(smtpFrom)) throw new Error("При включённой почте SMTP_FROM должен содержать корректный адрес");
+  }
+  const passwordResetMinutes = readPositiveInteger(values, "PASSWORD_RESET_MINUTES", 30);
+  if (passwordResetMinutes > 60) throw new Error("PASSWORD_RESET_MINUTES должен быть в диапазоне от 1 до 60");
 
   return Object.freeze({
     appName: values.APP_NAME.trim(),
@@ -124,7 +143,18 @@ export function validateConfig(values) {
     dependencyTimeoutMs: readPositiveInteger(values, "DEPENDENCY_CHECK_TIMEOUT_MS", 1000),
     dependencyAttempts: readPositiveInteger(values, "DEPENDENCY_CHECK_ATTEMPTS", 3),
     dependencyRetryMs: readPositiveInteger(values, "DEPENDENCY_CHECK_RETRY_MS", 500),
-    brandingLogoPath: values.BRANDING_LOGO_PATH?.trim() || "data/branding-logo.bin"
+    brandingLogoPath: values.BRANDING_LOGO_PATH?.trim() || "data/branding-logo.bin",
+    smtpEnabled: smtpEnabled === "true",
+    smtpHost,
+    smtpPort,
+    smtpSecurity,
+    smtpUser,
+    smtpPassword,
+    smtpFrom,
+    smtpFromName: values.SMTP_FROM_NAME?.trim() || values.APP_NAME.trim(),
+    smtpClientName,
+    smtpTimeoutMs: readPositiveInteger(values, "SMTP_TIMEOUT_MS", 10000),
+    passwordResetMinutes
   });
 }
 

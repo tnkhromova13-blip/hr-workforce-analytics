@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
-import { brandingPage, dashboardPage, errorPage, homePath, importMappingPage, importPreviewPage, importQueuePage, loginPage, passwordPage, recoveryPage, storagePage, userFormPage, usersPage, workspacePage } from "./auth/views.js";
+import { brandingPage, dashboardPage, errorPage, homePath, importMappingPage, importPreviewPage, importQueuePage, loginPage, passwordPage, recoveryPage, resetPasswordPage, storagePage, userFormPage, usersPage, workspacePage } from "./auth/views.js";
 import { createMovementTemplate } from "./import/xlsx.js";
 import { readBackupFreshness } from "./ops/backup.js";
 
@@ -90,6 +90,14 @@ function clearSessionCookie(secure) {
   return `session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure ? "; Secure" : ""}`;
 }
 
+function recoveryCookie(token, secure, maxAgeSeconds) {
+  return `recovery=${encodeURIComponent(token)}; Path=/reset-password; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSeconds}${secure ? "; Secure" : ""}`;
+}
+
+function clearRecoveryCookie(secure) {
+  return `recovery=; Path=/reset-password; HttpOnly; SameSite=Strict; Max-Age=0${secure ? "; Secure" : ""}`;
+}
+
 async function readForm(request) {
   const contentType = request.headers["content-type"] || "";
   if (!contentType.startsWith("application/x-www-form-urlencoded")) {
@@ -161,7 +169,7 @@ function isAllowed(session, path, url) {
   return true;
 }
 
-export function createApp({ config, logger, auth, admin, businessStorage, importer, workforce, branding = { getLogo: () => ({ content: Buffer.from(""), contentType: "image/svg+xml", custom: false }) }, startedAt = new Date() }) {
+export function createApp({ config, logger, auth, admin, recovery, mailer, businessStorage, importer, workforce, branding = { getLogo: () => ({ content: Buffer.from(""), contentType: "image/svg+xml", custom: false }) }, startedAt = new Date() }) {
   const readyPage = readyTemplate
     .replaceAll("{{APP_NAME}}", config.appName)
     .replaceAll("{{APP_ENV}}", config.appEnv);
@@ -170,6 +178,12 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
   const rateLimitWindowSeconds = config.rateLimitWindowSeconds || 60;
   const loginSourceLimiter = createWindowLimiter(config.loginSourceLimit || 30, rateLimitWindowSeconds);
   const recoverySourceLimiter = createWindowLimiter(config.recoverySourceLimit || 10, rateLimitWindowSeconds);
+  const recoveryService = recovery || {
+    request(identifier) { admin.requestRecovery(identifier); return null; },
+    inspect() { return null; },
+    reset() { throw new Error("Восстановление по ссылке не настроено"); }
+  };
+  const mailService = mailer || { async sendRecovery() {}, listDeliveries() { return []; } };
 
   return createServer((request, response) => {
     void handleRequest(request, response).catch((error) => {
@@ -277,9 +291,40 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
         return;
       }
       recoverySourceLimiter.record(sourceHash);
-      const form = await readForm(request); admin.requestRecovery(form.get("identifier") || "");
+      const form = await readForm(request); const recoveryRequest = recoveryService.request(form.get("identifier") || "");
+      if (recoveryRequest) {
+        const origin = config.publicOrigin || `http://${request.headers.host || "localhost"}`;
+        const resetUrl = `${origin}/reset-password#token=${encodeURIComponent(recoveryRequest.token)}`;
+        void mailService.sendRecovery(recoveryRequest, resetUrl).catch((error) => {
+          logger.error("mail_delivery_unexpected_failure", "Неожиданный сбой почтового сервиса", { requestId, errorName: error.name });
+        });
+      }
       logger.info("recovery_requested", "Запрос восстановления принят", { requestId });
       redirect(response, "/forgot-password?sent=1", requestId); return;
+    }
+
+    if (new Set(["GET", "HEAD"]).has(method) && path === "/reset-password") {
+      send(response, 200, "text/html; charset=utf-8", resetPasswordPage({ appName: config.appName, valid: Boolean(recoveryService.inspect(cookies.recovery)) }), requestId, method); return;
+    }
+    if (method === "POST" && path === "/reset-password/claim") {
+      const form = await readForm(request); const token = form.get("token") || "";
+      if (!recoveryService.inspect(token)) {
+        send(response, 400, "text/plain; charset=utf-8", "Ссылка недействительна", requestId, method, { "set-cookie": clearRecoveryCookie(secureCookie) }); return;
+      }
+      send(response, 204, "text/plain; charset=utf-8", "", requestId, method, { "set-cookie": recoveryCookie(token, secureCookie, (config.passwordResetMinutes || 30) * 60) }); return;
+    }
+    if (method === "POST" && path === "/reset-password") {
+      const form = await readForm(request); const token = cookies.recovery || "";
+      try {
+        recoveryService.reset({ token, newPassword: form.get("newPassword") || "", repeatedPassword: form.get("repeatedPassword") || "" });
+        logger.info("password_reset_by_link", "Пароль изменён по одноразовой ссылке", { requestId });
+        send(response, 200, "text/html; charset=utf-8", resetPasswordPage({ appName: config.appName, success: true }), requestId, method, { "set-cookie": clearRecoveryCookie(secureCookie) });
+      } catch (error) {
+        const errors = error.field ? { [error.field]: error.message } : { form: error.message };
+        logger.warning("password_reset_link_rejected", "Сброс по ссылке отклонён", { requestId, code: error.code });
+        send(response, 422, "text/html; charset=utf-8", resetPasswordPage({ appName: config.appName, valid: error.code !== "INVALID_TOKEN", errors }), requestId, method, error.code === "INVALID_TOKEN" ? { "set-cookie": clearRecoveryCookie(secureCookie) } : {});
+      }
+      return;
     }
 
     if (method === "POST" && path === "/login") {
@@ -442,7 +487,7 @@ export function createApp({ config, logger, auth, admin, businessStorage, import
     if (new Set(["GET", "HEAD"]).has(method) && path === "/users") {
       if (!requireHr()) return;
       const flashToken = url.searchParams.get("flash"); const temporaryPassword = flashToken ? secretFlashes.get(flashToken) || "" : ""; if (flashToken) secretFlashes.delete(flashToken);
-      send(response, 200, "text/html; charset=utf-8", usersPage({ appName: config.appName, session, users: admin.listUsers(Object.fromEntries(url.searchParams)), notifications: admin.getNotifications(), audit: admin.getAudit(), idleMinutes: admin.getIdleMinutes(), flash: url.searchParams.get("message") || "", error: url.searchParams.get("error") || "", temporaryPassword }), requestId, method); return;
+      send(response, 200, "text/html; charset=utf-8", usersPage({ appName: config.appName, session, users: admin.listUsers(Object.fromEntries(url.searchParams)), notifications: admin.getNotifications(), audit: admin.getAudit(), mailDeliveries: mailService.listDeliveries(), idleMinutes: admin.getIdleMinutes(), flash: url.searchParams.get("message") || "", error: url.searchParams.get("error") || "", temporaryPassword }), requestId, method); return;
     }
     if (new Set(["GET", "HEAD"]).has(method) && path === "/users/new") {
       if (!requireHr()) return; send(response, 200, "text/html; charset=utf-8", userFormPage({ appName: config.appName, session, departments: adminDepartments() }), requestId, method); return;

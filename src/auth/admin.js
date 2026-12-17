@@ -78,6 +78,7 @@ export function createAdminService(database, { now = () => new Date() } = {}) {
       temporary_password_expires_at = ?, must_change_password = 1, updated_at = ? WHERE id = ?`)
       .run(password.hash, password.salt, new Date(currentTime.getTime() + 72 * 60 * 60 * 1000).toISOString(), currentTime.toISOString(), userId);
     database.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
+    database.prepare("UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL").run(currentTime.toISOString(), userId);
     return plain;
   }
 
@@ -132,6 +133,7 @@ export function createAdminService(database, { now = () => new Date() } = {}) {
       database.prepare(`UPDATE users SET login = ?, login_normalized = ?, first_name = ?, last_name = ?, email = ?, role = ?, department_code = ?, updated_at = ? WHERE id = ?`)
         .run(input.login.trim(), normalize(input.login), input.firstName.trim(), input.lastName.trim(), input.email.trim(), input.role, departmentCodes[0], now().toISOString(), id);
       replaceDepartments(id, departmentCodes);
+      database.prepare("UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL").run(now().toISOString(), id);
       if (rightsChanged) database.prepare("DELETE FROM sessions WHERE user_id = ?").run(id);
       audit(actorId, "USER_UPDATED", id, { rightsChanged, departmentCodes });
       database.exec("COMMIT");
@@ -154,6 +156,7 @@ export function createAdminService(database, { now = () => new Date() } = {}) {
       const archivedAt = now().toISOString();
       database.prepare("UPDATE users SET status = 'ARCHIVED', password_hash = NULL, password_salt = NULL, temporary_password_expires_at = NULL, must_change_password = 0, archived_at = ?, anonymized_at = NULL, updated_at = ? WHERE id = ?").run(archivedAt, archivedAt, id);
       database.prepare("DELETE FROM sessions WHERE user_id = ?").run(id);
+      database.prepare("UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL").run(archivedAt, id);
       database.prepare("UPDATE recovery_requests SET status = 'CLOSED', resolved_at = ? WHERE user_id = ? AND status = 'OPEN'").run(now().toISOString(), id);
       audit(actorId, "USER_ARCHIVED", id, { reason });
       database.exec("COMMIT");

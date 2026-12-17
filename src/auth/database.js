@@ -116,6 +116,28 @@ const MIGRATION = `
     resolved_at TEXT
   );
   CREATE UNIQUE INDEX IF NOT EXISTS recovery_requests_open_idx ON recovery_requests(user_id) WHERE status = 'OPEN';
+  CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS password_reset_tokens_user_idx ON password_reset_tokens(user_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS password_reset_tokens_expiry_idx ON password_reset_tokens(expires_at);
+  CREATE TABLE IF NOT EXISTS mail_delivery_log (
+    id TEXT PRIMARY KEY,
+    user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    recipient TEXT NOT NULL,
+    template TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('SENT', 'FAILED', 'SKIPPED')),
+    error_code TEXT,
+    created_at TEXT NOT NULL,
+    sent_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS mail_delivery_log_created_idx ON mail_delivery_log(created_at DESC);
+  CREATE INDEX IF NOT EXISTS mail_delivery_log_user_idx ON mail_delivery_log(user_id, created_at DESC);
   CREATE TABLE IF NOT EXISTS auth_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -141,6 +163,7 @@ export function openAuthDatabase(databasePath, { seedTestUsers = false, now = ()
     if (!userColumns.some((column) => column.name === "anonymized_at")) database.exec("ALTER TABLE users ADD COLUMN anonymized_at TEXT");
     database.prepare("UPDATE users SET archived_at = updated_at WHERE status = 'ARCHIVED' AND archived_at IS NULL").run();
     database.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?)").run(now().toISOString());
+    database.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (5, ?)").run(now().toISOString());
     database.prepare("INSERT OR IGNORE INTO auth_settings (key, value, updated_at) VALUES ('session_idle_minutes', '30', ?)").run(now().toISOString());
     database.exec("COMMIT");
   } catch (error) {
