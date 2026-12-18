@@ -110,6 +110,45 @@ test("production rejects foreign origins and limits automated authentication req
   }, { appEnv: "production", publicOrigin: "https://hr.example.ru", loginSourceLimit: 2, recoverySourceLimit: 1, rateLimitWindowSeconds: 60 });
 });
 
+test("production accepts corporate-browser null origin only for a verified same-origin proxy request", async () => {
+  await withServer(async (baseUrl) => {
+    const corporateBrowserHeaders = {
+      origin: "null",
+      "sec-fetch-site": "same-origin",
+      "x-forwarded-host": "hr.example.ru",
+      "x-forwarded-proto": "https",
+      "content-type": "application/x-www-form-urlencoded"
+    };
+    const accepted = await fetch(`${baseUrl}/login`, {
+      method: "POST",
+      headers: corporateBrowserHeaders,
+      body: new URLSearchParams({ login: "unknown", password: "wrong" })
+    });
+    assert.equal(accepted.status, 401);
+
+    const crossSite = await fetch(`${baseUrl}/login`, {
+      method: "POST",
+      headers: { ...corporateBrowserHeaders, "sec-fetch-site": "cross-site" },
+      body: new URLSearchParams({ login: "unknown", password: "wrong" })
+    });
+    assert.equal(crossSite.status, 403);
+
+    const wrongDestination = await fetch(`${baseUrl}/login`, {
+      method: "POST",
+      headers: { ...corporateBrowserHeaders, "x-forwarded-host": "other.example.ru" },
+      body: new URLSearchParams({ login: "unknown", password: "wrong" })
+    });
+    assert.equal(wrongDestination.status, 403);
+
+    const missingOrigin = await fetch(`${baseUrl}/login`, {
+      method: "POST",
+      headers: Object.fromEntries(Object.entries(corporateBrowserHeaders).filter(([name]) => name !== "origin")),
+      body: new URLSearchParams({ login: "unknown", password: "wrong" })
+    });
+    assert.equal(missingOrigin.status, 403);
+  }, { appEnv: "production", publicOrigin: "https://hr.example.ru", trustProxy: true });
+});
+
 test("email recovery link changes the password once without exposing the account", async () => {
   await withServer(async (baseUrl, { database, auth, sentMail }) => {
     const activeSession = auth.login("manager.a.test", "Manager2026Pass");

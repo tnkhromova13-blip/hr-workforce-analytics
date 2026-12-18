@@ -54,6 +54,37 @@ function requestSource(request, trustProxy) {
   return createHash("sha256").update(address).digest("hex").slice(0, 20);
 }
 
+function normalizedOrigin(value) {
+  if (!value || value === "null") return null;
+  try {
+    return new URL(value).origin;
+  } catch {
+    return null;
+  }
+}
+
+function effectiveRequestOrigin(request, trustProxy) {
+  const forwardedHost = trustProxy ? request.headers["x-forwarded-host"]?.toString().split(",")[0]?.trim() : "";
+  const forwardedProto = trustProxy ? request.headers["x-forwarded-proto"]?.toString().split(",")[0]?.trim() : "";
+  const host = forwardedHost || request.headers.host?.toString().trim();
+  const protocol = forwardedProto || (request.socket.encrypted ? "https" : "http");
+  if (!host || !new Set(["http", "https"]).has(protocol)) return null;
+  return normalizedOrigin(`${protocol}://${host}`);
+}
+
+function isTrustedPostOrigin(request, config) {
+  const expectedOrigin = normalizedOrigin(config.publicOrigin);
+  const suppliedOrigin = request.headers.origin?.toString();
+  if (normalizedOrigin(suppliedOrigin) === expectedOrigin) return true;
+
+  // Some managed corporate browsers deliberately emit Origin: null. Accept that
+  // opaque value only when browser Fetch Metadata confirms a same-origin form
+  // submission and the trusted proxy destination still matches PUBLIC_ORIGIN.
+  return suppliedOrigin === "null"
+    && request.headers["sec-fetch-site"] === "same-origin"
+    && effectiveRequestOrigin(request, config.trustProxy) === expectedOrigin;
+}
+
 function send(response, statusCode, contentType, body, requestId, method = "GET", extraHeaders = {}) {
   response.writeHead(statusCode, {
     "content-type": contentType,
@@ -220,7 +251,7 @@ export function createApp({ config, logger, auth, admin, recovery, mailer, busin
     const url = new URL(request.url || "/", "http://localhost");
     const path = url.pathname;
     const sourceHash = requestSource(request, config.trustProxy);
-    if (method === "POST" && config.appEnv === "production" && request.headers.origin !== config.publicOrigin) {
+    if (method === "POST" && config.appEnv === "production" && !isTrustedPostOrigin(request, config)) {
       logger.warning("origin_denied", "Отклонён запрос с недоверенным источником", { requestId, path, sourceHash });
       send(response, 403, "text/html; charset=utf-8", errorPage({ appName: config.appName, statusCode: 403, title: "Действие отклонено", message: "Обновите страницу сервиса и повторите действие", requestId }), requestId);
       return;
